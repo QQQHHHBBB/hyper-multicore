@@ -74,8 +74,8 @@ struct LocalInvocationProtocol {
 };
 
 // Portless phases bind tensors once at launch and use in-kernel synchronization.
-// All other workers retain full TaskDesc loading and event handling.
-enum class TaskDescriptorPolicy : uint32_t { FULL, PHASE_ONLY };
+// NO_TENSOR_DESCS keeps runtime events for workers binding operands via external records.
+enum class TaskDescriptorPolicy : uint32_t { FULL, PHASE_ONLY, NO_TENSOR_DESCS };
 
 template <typename Derived, VectorWorkerPolicy WorkerPolicy = VectorWorkerPolicy::LEGACY_ODD,
           RuntimeStorageBoundsPolicy StorageBoundsPolicy = RuntimeStorageBoundsPolicy::NATIVE_TILING,
@@ -440,7 +440,14 @@ class KernelWorkerBase {
       task_desc.dependency_poll_interval_us = 0;
       return;
     }
-    getTaskDesc(this->runtimeConfigPtr, &task_desc, task_id);
+    constexpr bool skipTensors = DescriptorPolicy == TaskDescriptorPolicy::NO_TENSOR_DESCS;
+    getTaskDesc<skipTensors>(this->runtimeConfigPtr, &task_desc, task_id);
+    if constexpr (skipTensors) {
+      if (task_desc.num_inputs != 0 || task_desc.num_outputs != 0) {
+        AscendC::Trap();
+        return;
+      }
+    }
     if ((task_desc.dependent_event != EVENT_INVALID_ID &&
          (task_desc.dependent_event & ~EVENT_PAIR_FLAG) >= runtime_event_capacity) ||
         (task_desc.trigger_event != EVENT_INVALID_ID &&

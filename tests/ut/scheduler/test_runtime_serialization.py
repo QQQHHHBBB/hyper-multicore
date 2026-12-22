@@ -237,6 +237,8 @@ class TestRuntimeCppReader(unittest.TestCase):
         cls.reader.read_ready_event.restype = ctypes.c_uint32
         cls.reader.read_protocol_profile.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         cls.reader.read_task.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        cls.reader.read_task_without_tensors.argtypes = cls.reader.read_task.argtypes
+        cls.reader.read_task_without_tensors.restype = None
         cls.reader.read_priority_dependencies.argtypes = [
             ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
         ]
@@ -391,6 +393,13 @@ class TestRuntimeCppReader(unittest.TestCase):
         observed = TaskDescC()
         self.reader.read_task(buffer, index, ctypes.byref(observed))
         self.assertEqual(bytes(observed), record)
+        # The portless reader still decodes every scalar, including event and profile fields.
+        scalar = TaskDescC()
+        self.reader.read_task_without_tensors(buffer, index, ctypes.byref(scalar))
+        expected = bytearray(record)
+        first, last = TaskDescC.inputs.offset, TaskDescC.tiling_data_position.offset
+        expected[first:last] = bytes(last - first)
+        self.assertEqual(bytes(scalar), expected)
         offsets = (ctypes.c_uint32 * 12)()
         self.reader.read_layout(buffer, offsets)
         capacity = runtime_config_task_capacity(cfg)
