@@ -1571,9 +1571,9 @@ def build_kda950_bwd_plan(
     # Divide independent output tiles, never the reduction axis. All groups use the same physical Cubes.
     split_dwo = (project_qkv and is_recompute and fuse_o_proj and o_proj_n_out % 256 == 0
                  and proj_dim % 256 == 0 and (o_proj_n_out // 256 * (proj_dim // 256)) % (2 * num_cubes) == 0)
-    wide_cp = is_cp and split_dwo and min(o_proj_n_out, proj_dim) >= 4096 and seq_len >= 256 * num_cubes
+    wide_cp = is_cp and split_dwo and min(o_proj_n_out, proj_dim) >= 4096
     early_conv = wide_cp and low_rank_hidden > 0
-    # On long packed sequences, leave two groups to cover ConvGrad before
+    # On packed sequences, leave two groups to cover ConvGrad before
     # the narrow F gradients. Eight output waves map to three, three and two.
     cover_conv_grad = early_conv and is_varlen and not fold_beta
     dwo_groups = 3 if cover_conv_grad else (2 if split_dwo else 1)

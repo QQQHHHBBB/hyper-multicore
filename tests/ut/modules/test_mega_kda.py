@@ -315,7 +315,8 @@ def test_v_prefix_releases_only_complete_convolution_rows(rows, hidden):
 
 
 @cpu_test
-@pytest.mark.parametrize("rows,out,gate,workers", [(4096, 4096, 4096, 64), (8192, 2048, 4096, 64),
+@pytest.mark.parametrize("rows,out,gate,workers", [(1024, 4096, 4096, 16), (4096, 4096, 4096, 16),
+                                                  (8192, 2048, 4096, 64),
                                                   (8192, 4096, 4096, 16), (8192, 4096, 0, 32),
                                                   (8192, 0, 4096, 64)])
 def test_cp_recompute_convolution_workers(rows, out, gate, workers):
@@ -586,7 +587,7 @@ def test_packed_output_weight_groups(width, groups):
 
 
 @cpu_test
-@pytest.mark.parametrize("rows", [2048, 8192, 32768])
+@pytest.mark.parametrize("rows", [1024, 2048, 3072, 4096, 8192, 16384, 32768])
 def test_cp_projection_schedule_is_rank_independent(rows):
     """Only the required state transfers and boundary repairs depend on the local document cuts."""
     schedules = []
@@ -603,9 +604,8 @@ def test_cp_projection_schedule_is_rank_independent(rows):
         schedules.append([(s.begin, s.count, s.lane_offset, s.logical_count, bytes(_record(result, s)))
                           for s in projections])
         assert _record(result, projections[1]).buf_idx[2] == result.o_proj_slots[-1]
-        if rows >= 8192:
-            assert [i for i, s in enumerate(projections)
-                    if _record(result, s).buf_idx[2] == result.o_proj_slots[-1]] == [1, 6, 7]
+        assert [i for i, s in enumerate(projections)
+                if _record(result, s).buf_idx[2] == result.o_proj_slots[-1]] == [1, 6, 7]
     assert all(schedule == schedules[0] for schedule in schedules)
 
 
