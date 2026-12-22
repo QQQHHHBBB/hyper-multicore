@@ -88,6 +88,7 @@ flowchart LR
    - 针对 `HyperMegaKda950` 启用 `--cce-auto-sync=off` 与 `-mllvm -cce-aicore-dcci-before-kernel-end=false`，配合严格显式屏障消除保守同步与退出 DCCI 刷新开销。
 
 5. **可选核内纯 BF16 投影融合与 `secondary` 候选窗口**
+   - 纯 Cube 的 A3 按输出块分批完成，每块就绪后立即启动该范围的 GatedRMSNorm。跨块的变长 chunk 只计算一次，按原文档索引定位 token。每个 O 投影等待对应块的全部 Head 完成归一化。MIX 搬运和带短尾的定长序列保留整段 A3。
    - `MixGroupScheduleBuilder` 支持 `secondary` 候选窗口接口，允许纯 AIC 非 MIX 任务在等待纯 AIV 或 CP 期间乱序重叠执行；核内已支持纯 BF16 `Blaze GEMM` 可选融合 `g_proj` / `o_proj`，并为二期方案 A-2（MXFP8 投影流水 + `dW` 重叠）保留完整调度底座。
    - F_B 和 G_B 的输入梯度形状为 `[M, K] × [K, 128]`。当 M 是 128 的倍数、K 至少为 4096 且按 256 对齐时，计划按本任务分配的 Cube 数选择每块 64 或 128 行，优先选能在一轮内完成的较小块。每个 Cube 负责所分行的全部 128 列，按原顺序累加完整 K 维。需要多轮或形状不匹配时沿用 Blaze 默认分块。
 

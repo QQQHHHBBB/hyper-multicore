@@ -10,8 +10,8 @@ import struct
 from .workspace import align_up
 
 KDA950_LAUNCH_MAGIC = 0x4B443935  # "KD95"
-KDA950_LAUNCH_VERSION = 3
-KDA950_BUFFER_LIMIT = 80
+KDA950_LAUNCH_VERSION = 4
+KDA950_BUFFER_LIMIT = 88
 KDA950_INVALID_BUF = 0xFFFFFFFF
 KDA950_SUBTASK_SLOT_BYTES = 512
 KDA950_SUBTASK_MAX_BUFS = 28
@@ -65,6 +65,9 @@ KDA950_CP_FLAG_STATE_READY = 1 << 23
 KDA950_CP_FLAG_B_ONLY = 1 << 24
 KDA950_BF16_GEMM_TILE_M64_N128 = 1
 KDA950_BF16_GEMM_TILE_M128_N128 = 2
+KDA950_BF16_GEMM_TILE_DW128 = 3
+KDA950_BF16_GEMM_TILE_M256_N128_K64 = 4
+KDA950_BF16_GEMM_TILE_M128_N256_K64 = 5
 KDA950_BF16_GEMM_NN = 0
 KDA950_BF16_GEMM_NT = 1
 KDA950_BF16_GEMM_TN = 2
@@ -79,7 +82,7 @@ ARCH35_UB_GUARD_BYTES = 16 * 1024
 
 
 class Kda950LaunchDescriptorC(ctypes.Structure):
-    """Exact mirror of MulticoreKda950::Kda950LaunchDescriptor (680 bytes)."""
+    """Exact mirror of MulticoreKda950::Kda950LaunchDescriptor (744 bytes)."""
 
     _fields_ = [
         ("runtime_bytes", ctypes.c_uint64),
@@ -379,7 +382,7 @@ class CpShmemTilingC(ctypes.Structure):
 CP_SHMEM_GEN_RECORD_OFFSET = Kda950SubtaskRecordC.tiling_bytes.offset + CpShmemTilingC.gen.offset
 
 
-assert ctypes.sizeof(Kda950LaunchDescriptorC) == 680
+assert ctypes.sizeof(Kda950LaunchDescriptorC) == 744
 assert ctypes.sizeof(Kda950SubtaskRecordC) == KDA950_SUBTASK_SLOT_BYTES
 assert ctypes.sizeof(A1PrepareRuntimeTilingC) == 72
 assert ctypes.sizeof(A2FwdHTilingC) == KDA950_SUBTASK_TILING_BYTES
@@ -1104,3 +1107,27 @@ def pack_cp_shmem_tiling(
             lastSegStart=last_seg_start,
         )
     )
+
+def apply_cann_tiles(records: bytes, device, cubes: int) -> bytes:
+    """Copy a plan and translate supported full-K BF16 tiles into Blaze flags."""
+    from hyper_multicore.scheduler.config import TaskType
+    from hyper_multicore.tasks._cann_tiling import bf16_matmul_tile, compile_platform
+
+    flags = {(128, 128, 64): KDA950_BF16_GEMM_TILE_DW128,
+             (256, 128, 64): KDA950_BF16_GEMM_TILE_M256_N128_K64,
+             (128, 256, 64): KDA950_BF16_GEMM_TILE_M128_N256_K64}
+    result = bytearray(records)
+    seen = {}
+    with compile_platform(device, cubes):
+        for offset in range(0, len(result), KDA950_SUBTASK_SLOT_BYTES):
+            rec = Kda950SubtaskRecordC.from_buffer(result, offset)
+            if rec.kind != int(TaskType.TASK_MATMUL) or rec.flags:
+                continue
+            tile = Bf16GemmTilingC.from_buffer_copy(rec.tiling_bytes)
+            if tile.outputBytes != 2:
+                continue
+            shape = (tile.m, tile.n, tile.k, ("NN", "NT", "TN")[tile.layout])
+            if shape not in seen:
+                seen[shape] = bf16_matmul_tile(*shape, cubes)
+            rec.flags = flags.get(seen[shape], 0)
+    return bytes(result)

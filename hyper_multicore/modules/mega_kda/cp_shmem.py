@@ -6,6 +6,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import pairwise
 from threading import RLock
 from typing import Any, Sequence
 
@@ -207,6 +208,14 @@ def slice_global_cu_seqlens(
       - Dense (`cu_seqlens is None`): single global sequence of length `cp_size * seq_local`.
       - Global varlen (`cu_seqlens[-1] == cp_size * seq_local`): arbitrary non-64-aligned packed documents.
     """
+    cu = None if cu_seqlens is None else tuple(map(int, cu_seqlens))
+    return slice_cp_snapshot(cu, seq_local, cp_size, cp_rank, with_convolution=with_convolution)
+
+
+def slice_cp_snapshot(
+    cu: tuple[int, ...] | None, seq_local: int, cp_size: int, cp_rank: int, *, with_convolution: bool = True,
+) -> tuple[tuple[int, ...] | None, bool, bool, bool]:
+    """Validate the current integer snapshot once and retain only this rank's interior cuts."""
     if seq_local <= 0 or cp_size <= 0 or not (0 <= cp_rank < cp_size):
         raise ValueError(f"Invalid CP parameters: seq_local={seq_local}, cp_size={cp_size}, cp_rank={cp_rank}")
 
@@ -214,40 +223,24 @@ def slice_global_cu_seqlens(
     if with_convolution and cp_size > 1 and seq_local < 3:
         raise ValueError(f"CP one-hop convolution requires seq_local >= 3, got {seq_local}")
 
-    if cp_size == 1:
-        cu_t = tuple(int(x) for x in cu_seqlens) if cu_seqlens is not None else None
-        if cu_t is not None:
-            if len(cu_t) < 2 or cu_t[0] != 0 or cu_t[-1] != seq_local or any(
-                cu_t[i] >= cu_t[i + 1] for i in range(len(cu_t) - 1)
-            ):
-                raise ValueError(f"Invalid CP=1 cu_seqlens for seq_local={seq_local}: {cu_t}")
-        return cu_t, False, False, True
-
-    if cu_seqlens is None:
+    if cu is None:
         has_in = cp_rank > 0
-        has_out = (cp_rank + 1) < cp_size
-        zero_trans = (not has_in) or (not has_out)
-        return None, has_in, has_out, zero_trans
+        has_out = cp_rank + 1 < cp_size
+        return None, has_in, has_out, not (has_in and has_out)
 
-    cu_list = [int(x) for x in cu_seqlens]
     global_len = cp_size * seq_local
-    if (
-        len(cu_list) < 2
-        or cu_list[0] != 0
-        or cu_list[-1] != global_len
-        or any(cu_list[i] >= cu_list[i + 1] for i in range(len(cu_list) - 1))
-    ):
-        raise ValueError(
-            f"CP={cp_size} expects strictly increasing global cu_seqlens [0, ..., {global_len}], got {cu_list}"
-        )
+    if len(cu) < 2 or cu[0] != 0 or cu[-1] != global_len or any(a >= b for a, b in pairwise(cu)):
+        raise ValueError(f"CP={cp_size} expects strictly increasing global cu_seqlens [0, ..., {global_len}], got {cu}")
+    if cp_size == 1:
+        return cu, False, False, True
 
-    g0 = cp_rank * seq_local
-    g1 = g0 + seq_local
-    cu_set = set(cu_list)
-    inner = [b - g0 for b in cu_list if g0 < b < g1]
-    local_cu = tuple([0, *inner, seq_local])
-    has_in = (cp_rank > 0) and (g0 not in cu_set)
-    has_out = ((cp_rank + 1) < cp_size) and (g1 not in cu_set)
-    # Transition M_r is 0 if any document resets inside this rank, or if rank doesn't bridge in->out.
-    zero_trans = (len(inner) > 0) or (not has_in) or (not has_out)
-    return local_cu, has_in, has_out, zero_trans
+    start = cp_rank * seq_local
+    end = start + seq_local
+    first = bisect_left(cu, start)
+    stop = bisect_left(cu, end, lo=first)
+    has_in = cu[first] != start
+    has_out = cu[stop] != end
+    if not has_in:
+        first += 1
+    local = (0, *(b - start for b in cu[first:stop]), seq_local)
+    return local, has_in, has_out, first < stop or not (has_in and has_out)

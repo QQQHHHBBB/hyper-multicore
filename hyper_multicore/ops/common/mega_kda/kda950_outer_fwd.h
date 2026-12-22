@@ -443,7 +443,7 @@ __aicore__ inline void ComputeVarlenHaloAndResetMask950(
 __aicore__ inline void IssueShortConvLoad950(
     AscendC::LocalTensor<bfloat16_t> dstBuf,
     GM_ADDR *srcAddrs, GM_ADDR convStateInAddr,
-    uint32_t taskIdx, uint32_t numRowBlocks, uint32_t numHeadGroups,
+    uint32_t taskIdx, uint32_t numRowBlocks, uint32_t numHeadGroups, uint32_t firstRow,
     uint32_t headOffset, uint32_t totalHeads, uint32_t S, uint32_t HT,
     bool hasConvState, uint16_t rowBlocks32B, uint16_t htBlocks32B, uint16_t htTokStride32B,
     AscendC::TEventID evM2V) {
@@ -455,7 +455,7 @@ __aicore__ inline void IssueShortConvLoad950(
   const uint32_t hg = tmpIdx % numHeadGroups;
   const uint32_t which = tmpIdx / numHeadGroups;
   const uint32_t hBase = headOffset + hg * HT;
-  const uint32_t rStart = rb * BT;
+  const uint32_t rStart = firstRow + rb * BT;
   const uint32_t curT = (S - rStart < BT) ? (S - rStart) : BT;
   __gm__ bfloat16_t *srcBase = reinterpret_cast<__gm__ bfloat16_t *>(srcAddrs[which]);
 
@@ -501,7 +501,8 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortConvSiluAiv(
     uint32_t headOffset, uint32_t headCount, uint32_t totalHeads,
     uint32_t S, uint32_t seqNum, bool isVarLen,
     bool hasConvState, bool storeFinalConv,
-    uint32_t logicalWorker, uint32_t logicalWorkers) {
+    uint32_t logicalWorker, uint32_t logicalWorkers, uint32_t firstRow, uint32_t rowCount,
+    uint32_t branch) {
   using namespace AscendC;
   if (logicalWorkers == 0U || logicalWorker >= logicalWorkers || headCount == 0U || S == 0U) {
     return;
@@ -551,11 +552,18 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortConvSiluAiv(
   GM_ADDR dstAddrs[3] = {qConvOutAddr, kConvOutAddr, vConvOutAddr};
 
   const uint32_t numHeadGroups = headCount / HT;
-  const uint32_t numRowBlocks = (S + BT - 1U) / BT;
-  const uint32_t totalConvTasks = 3U * numHeadGroups * numRowBlocks;
+  const uint32_t numRowBlocks = ((rowCount == 0U ? S : rowCount) + BT - 1U) / BT;
+  // Branch 0 covers all three inputs (including backward recomputation).
+  // Branches 1..3 select the Q, K or V slice of the same flattened task space.
+  if (branch > 3U) {
+    AscendC::Trap();
+  }
+  const uint32_t branchTiles = numHeadGroups * numRowBlocks;
+  const uint32_t totalConvTasks = (branch == 0U ? 3U : 1U) * branchTiles;
+  const uint32_t branchBegin = (branch == 0U ? 0U : branch - 1U) * branchTiles;
   const uint32_t basePerW = totalConvTasks / logicalWorkers;
   const uint32_t remW = totalConvTasks % logicalWorkers;
-  const uint32_t taskBegin = logicalWorker * basePerW + (logicalWorker < remW ? logicalWorker : remW);
+  const uint32_t taskBegin = branchBegin + logicalWorker * basePerW + (logicalWorker < remW ? logicalWorker : remW);
   const uint32_t myTasks = basePerW + (logicalWorker < remW ? 1U : 0U);
 
   if (myTasks > 0U) {
@@ -570,7 +578,7 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortConvSiluAiv(
     SetFlag<HardEvent::MTE3_V>(evOutM3V[1]);
 
     WaitFlag<HardEvent::V_MTE2>(evInVM2[0]);
-    IssueShortConvLoad950(inBf0, srcAddrs, convStateInAddr, taskBegin, numRowBlocks, numHeadGroups,
+    IssueShortConvLoad950(inBf0, srcAddrs, convStateInAddr, taskBegin, numRowBlocks, numHeadGroups, firstRow,
                           headOffset, totalHeads, S, HT, hasConvState, rowBlocks32B, htBlocks32B,
                           htTokStride32B, evInM2V[0]);
 
@@ -587,13 +595,13 @@ __aicore__ __attribute__((noinline)) void RunKda950ShortConvSiluAiv(
       const uint32_t hg = tmpIdx % numHeadGroups;
       const uint32_t which = tmpIdx / numHeadGroups;
       const uint32_t hBase = headOffset + hg * HT;
-      const uint32_t rStart = rb * BT;
+      const uint32_t rStart = firstRow + rb * BT;
       const uint32_t curT = (S - rStart < BT) ? (S - rStart) : BT;
 
       if (idx + 1U < myTasks) {
         WaitFlag<HardEvent::V_MTE2>(evInVM2[nextSlot]);
         IssueShortConvLoad950((nextSlot == 0U) ? inBf0 : inBf1, srcAddrs, convStateInAddr, task + 1U,
-                              numRowBlocks, numHeadGroups, headOffset, totalHeads, S, HT, hasConvState,
+                              numRowBlocks, numHeadGroups, firstRow, headOffset, totalHeads, S, HT, hasConvState,
                               rowBlocks32B, htBlocks32B, htTokStride32B, evInM2V[nextSlot]);
       }
 

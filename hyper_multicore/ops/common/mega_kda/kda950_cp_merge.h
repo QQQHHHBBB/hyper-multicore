@@ -465,9 +465,7 @@ class Kda950CpMergeVector {
 
     if (n_ <= 1) {
       for (uint64_t h = hBegin; h < hEnd; ++h) {
-        if ((h & 1ULL) != subIdx) {
-          continue;
-        }
+        // A single source is dispatched as a pure Vector stage, without sibling AIVs.
         LoadHeFp32(SrcRank(rank_, n_, 0, forward_), h);
         StoreUserH(h);
       }

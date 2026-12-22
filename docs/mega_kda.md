@@ -55,6 +55,23 @@ loss.backward()
 默认要求 S 为正，启用上下文并行时每个 rank 至少提供 3 个 token。若传入卷积初态且所有文档均为空，允许 S 为 0，返回空输出，反向梯度均为零。
 可选的 `cu_seqlens` 为全局文档边界，从 0 到 `S * cp_size`，所有 rank 传相同内容。默认要求严格递增。传入卷积初态时允许相邻边界相同，表示空文档。
 
+同一批次有多层共享边界时，可以在投影前调用 `meta = core.prepare_sequence_metadata(cu_seqlens, seq_len=S)`，其中 S 是本卡 token 数。各层通过 `cu_seqlens=meta` 复用这份不可变快照。优先传 CPU 边界或 Python 序列，传入 NPU Tensor 会在准备时回读一次。直接把 NPU Tensor 传给各层仍会逐次回读。文档边界变化时重新准备，不能跨 CP rank、组大小或分片长度复用。
+
+可选的输入投影调用为 `layer(None, None, None, g, beta, g_out, hidden_states=x, qkv_proj_weights=(wq, wk, wv))`。三份无偏置 BF16 权重均为 `[H*128, K]`。前向按 token 块做全 K 投影，用原 ShortConv 处理已就绪的行。CP 先投影最后一块以提供卷积历史。在 CP 下，Halo 只等待尾块的 Q、K、V 三个投影完成。宽度为 4 的卷积只传递最后 3 行历史，文档起点之前的历史补零。反向在卷积梯度和边界回传就绪后，在核内执行三路投影的 dX、dW。投影权重梯度由调用方跨 CP 汇总。
+
+传入 `b_proj_weight` 时，令 `beta=None`，模块在核内计算无偏置 BF16 投影 `hidden_states @ b_proj_weight.T`，再沿用原有的 sigmoid 及梯度链路。标量模式的权重为 `[H, K]`，逐通道模式为 `[H*128, K]`。可独立使用，也可同时融合所有输入和输出投影。
+
+```python
+y = layer(None, None, None, None, None,
+          hidden_states=x, qkv_proj_weights=(wq, wk, wv),
+          b_proj_weight=wb, low_rank_gate_weights=(fa, fb, ga, gb),
+          o_proj_weight=wo, cu_seqlens=meta)
+```
+
+启用输出投影时，默认将至少 2048 行的输入分成两个连续窗口，首窗向上对齐到 512 行。较短的输入使用一个窗口。可用 `proj_block_rows` 指定窗口行数，例如传入 1024 恢复原有的分块。每个窗口在全部头完成归一化后启动输出投影。
+
+各投影复用同一个 BF16 GEMM。双低秩与 QKV、B 同时启用时，共享输入的梯度按 F、G、V、K、Q、B 的顺序在核内逐次累加，每次舍入到 BF16。这样保留了先在外部算 B 再调用 QKV 融合模块时的加法顺序。其他外部计算图可能使用不同的加法顺序。原生矩阵乘还可能沿 K 维拆分窄矩阵，无法保证逐比特一致。需要保留外部 B 投影的归约顺序时，继续传入 `beta`。更换版本时请同步更新设备算子与 Python 包。
+
 三个深度卷积权重各有 `H*D` 行、4 个抽头，可保留单例输入通道。
 归一化权重为 `[D]`。这些权重均使用 BF16。
 `A_log` 为 `[H]`、`dt_bias` 为 `[H*D]`，两者必须保留 FP32。
@@ -64,6 +81,7 @@ loss.backward()
 已在外部生成衰减门 `g` 时，提供 `g_out` 或同时提供 `hidden_states` 和 `g_proj_weight`，两种方式互斥。
 后者融合 G 投影，输入宽度为 K，权重形状为 `[H*D, K]`。
 可选的 `o_proj_weight` 为 `[N, H*D]`，将返回值的最后一维变为 N。
+构造时可设 `use_cann_tiling=True`，在首次上传计划时查询 CANN MatMulV3 的 BF16 分块。需要可用的 eager TBE 环境。仅将支持的完整 K 轴基本块映射到 Blaze，保留已有的窄矩阵特化。切 K、需要额外工作区或未知模板沿用默认策略。默认关闭。
 训练支持 `save` 和 `recompute`。关闭梯度或没有任何可求导输入和参数时使用推理路径。
 
 **可选的 Q/K/V 卷积初态**
@@ -85,15 +103,15 @@ d_initial_state = torch.autograd.grad(y, states, grad_outputs=torch.ones_like(y)
 
 CP 模式下所有 rank 传入相同的全局初态。文档跨卡时，后续卡优先使用前卡真实 token 补齐窗口。若前卡只有 1 或 2 个该文档的 token，仍从显式初态补足余下位置。反向通过现有 Halo 将跨卡贡献返回，只有包含文档起点的 rank 保留该文档的初态梯度。需要在每个 rank 获取全部文档的梯度时，由调用方对这些梯度做一次 CP 组求和。`reduce_param_grads` 只控制参数梯度。
 
-**双低秩投影**。输入 `x` 为 BF16，形状为 `[S, K]` 或 `[1, S, K]`。F、G 各自先投影到 128 维，再扩展至 `H*128`。两路均无偏置。按 PyTorch Linear 顺序传入权重，A 形状为 `[128, K]`，B 为 `[H*128, 128]`。Q/K/V、beta 与 O 保留在外部。
+**双低秩投影**。输入 `x` 为 BF16，形状为 `[S, K]` 或 `[1, S, K]`。F、G 各自先投影到 128 维，再扩展至 `H*128`。两路均无偏置。按 PyTorch Linear 顺序传入权重，A 形状为 `[128, K]`，B 为 `[H*128, 128]`。可以传入外部 beta 或使用上述 B 投影。可选传入 O 投影权重。
 
 ```python
 y = layer(q, k, v, None, beta, hidden_states=x,
-          low_rank_gate_weights=(f_a.weight, f_b.weight, g_a.weight, g_b.weight))
-y = o_proj(y)
+          low_rank_gate_weights=(f_a.weight, f_b.weight, g_a.weight, g_b.weight),
+          o_proj_weight=o_proj.weight)
 ```
 
-此时不可再传入已计算的门值、`g_proj_weight` 或 `o_proj_weight`。四个权重的梯度均为本地贡献。CP 训练中，F 在 A1 之前完成，G 的扩展与前向状态交换并行。反向将已就绪的 G 梯度安排在状态交换时计算，F 梯度在 A6 后与短卷积反向并行。两路对输入的梯度在返回前相加。
+此时不可再传入已计算的门值或 `g_proj_weight`。这些投影权重的梯度均为本地贡献。CP 训练中，F 在 A1 之前完成，G 的扩展与前向状态交换并行。反向将已就绪的 G 梯度安排在状态交换时计算，F 梯度在 A6 后与短卷积反向并行。两路对输入的梯度在返回前相加。
 
 构造 `MegaKda` 时用 `reduce_param_grads` 指定三个卷积权重、归一化权重、`A_log` 和 `dt_bias` 的梯度归约方式。
 

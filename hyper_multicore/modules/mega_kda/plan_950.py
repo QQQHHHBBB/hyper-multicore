@@ -36,6 +36,7 @@ from .kda950_tiling import (
     KDA950_A5_FLAG_SKIP_DH0_CLEAR,
     KDA950_A6_FLAG_EXTERNAL_STEP,
     KDA950_BF16_GEMM_TILE_M64_N128,
+    KDA950_BF16_GEMM_TILE_DW128,
     KDA950_BF16_GEMM_TILE_M128_N128,
     KDA950_CONVBWD_FLAG_FUSE_BETA_BWD,
     KDA950_CONVBWD_FLAG_FUSE_NORM_W_REDUCE,
@@ -197,6 +198,8 @@ class _Stage(NamedTuple):
     count: int
     dep: int
     trigger: int
+    lane_offset: int = 0
+    logical_count: int = 0
 
 
 @lru_cache(maxsize=32)
@@ -239,8 +242,8 @@ def _compile_schedule(
         task.tiling_data_position = 0
         task.tiling_data_offset = stage.offset
         task.task_index = task_id
-        task.extra_value_0 = logical_id
-        task.extra_value_1 = stage.count
+        task.extra_value_0 = logical_id + stage.lane_offset
+        task.extra_value_1 = stage.logical_count or stage.count
         task.dependent_event = stage.dep
         task.trigger_event = stage.trigger
         task.dependency_poll_interval_us = 0
@@ -324,23 +327,29 @@ class _PlanBuilder:
     def gate_gemm(
         self, buffers: tuple[int, int, int], m: int, n: int, k: int, layout: str, *,
         dep: int = EVENT_INVALID_ID, done: int = EVENT_INVALID_ID,
-        begin: int = 0, count: int | None = None,
+        output_offset: int = 0,
+        cube_begin: int = 0, cube_count: int | None = None,
     ) -> None:
-        # F_B/G_B dX: cover all 128 columns, with at most one full-K tile per Cube.
-        workers = self.num_cubes if count is None else count
+        workers = self.num_cubes if cube_count is None else cube_count
         tile = 0
-        if layout == "NN" and n == 128 and k >= 4096 and k % 256 == 0 and m % 128 == 0:
+        # One wave for narrow gate outputs or dMid. Preserve the full reduction.
+        narrow = (layout == "NN" and n == 128) or (layout == "NT" and n <= 128)
+        if narrow and k >= 4096 and k % 256 == 0 and m % 128 == 0:
             if m <= 64 * workers:
                 tile = KDA950_BF16_GEMM_TILE_M64_N128
             elif m <= 128 * workers:
                 tile = KDA950_BF16_GEMM_TILE_M128_N128
+        # A narrow dW can have fewer output tiles than workers. Keep the original K loop.
+        if layout == "TN" and min(m, n) <= 128 and max(m, n) % 128 == 0:
+            if (max(m, n) + 255) // 256 < workers:
+                tile = KDA950_BF16_GEMM_TILE_DW128
         record = pack_subtask_record(
-            kind=int(TaskType.TASK_MATMUL), flags=tile, buf_indices=buffers,
+            kind=int(TaskType.TASK_MATMUL), flags=tile, buf_indices=buffers, extra_u64=[0, 0, output_offset],
             tiling_bytes=pack_bf16_gemm_tiling(m=m, n=n, k=k, layout=layout),
         )
         self.add_cube_stage(
             task_type=TaskType.TASK_MATMUL, record_offset=self.add_record(record),
-            cube_begin=begin, cube_count=workers,
+            cube_begin=cube_begin, cube_count=workers,
             dep_event=dep, trig_event=done,
         )
 
@@ -353,9 +362,12 @@ class _PlanBuilder:
         cube_count: int,
         dep_event: int,
         trig_event: int,
+        lane_offset: int = 0,
+        logical_count: int = 0,
     ) -> None:
         self._stages.append(_Stage(
             TaskAiCoreType.TASK_AICORE_CUBE, task_type, record_offset, cube_begin, cube_count, dep_event, trig_event,
+            lane_offset, logical_count,
         ))
 
     def add_vec_stage(
@@ -387,6 +399,9 @@ _FWD_PLAN_CACHE_LIMIT = 128
 def clear_fwd_plan_cache() -> None:
     """Clear cached 950DT forward schedule plans."""
     _FWD_PLAN_CACHE.clear()
+    _finalize_windows.cache_clear()
+    _state_routes.cache_clear()
+    _pool_policy.cache_clear()
     _compile_schedule.cache_clear()
 
 
@@ -419,6 +434,7 @@ def _fold_beta(
     return done
 
 
+@lru_cache(maxsize=64, typed=True)
 def _pool_policy(size: int, heads: int, vecs: int, mode: str, reduce: bool) -> CpPolicy:
     policy = select_cp_policy(size, heads, vecs, mode, reduce_param_grads=reduce)
     # The pool signature must agree across ranks even when adjacent documents
@@ -450,6 +466,7 @@ class _StateRoute(NamedTuple):
         return self.position == 0
 
 
+@lru_cache(maxsize=128)
 def _state_routes(
     spans: tuple[tuple[int, int], ...] | None, size: int, rank: int, mode: str, vecs: int, *, backward: bool,
 ) -> tuple[_StateRoute, ...]:
@@ -562,8 +579,26 @@ class _StateExchange:
             if 0 < pos < last and not route.direct:
                 dep = vector(TaskType.TASK_KDA_FS_CP_SCAN_UPDATE, 0, [hm, send], pb.num_vecs)
             if route.direct:
-                dep = vector(put, KDA950_CP_FLAG_DIRECT_AG, pair, route.size)
+                # Incoming peers occupy the low AIVs. The send buffer remains live until
+                # the following all-worker MIX join. A second document can reuse it earlier,
+                # so retain an explicit send fence when the rank straddles a document cut.
+                sends = last - pos
+                if sends:
+                    first = 0 if route.backward else route.rank + 1
+                    rec = self._record(route, put, flags | KDA950_CP_FLAG_DIRECT_AG, pair, step=first)
+                    fence = pb.alloc_event(sends) if len(self.routes) > 1 else EVENT_INVALID_ID
+                    pb.add_vec_stage(task_type=put, record_offset=rec, vec_begin=pb.num_vecs - sends,
+                                     vec_count=sends, dep_event=dep, trig_event=fence)
+                    if fence != EVENT_INVALID_ID:
+                        dep = fence
                 if pos:
+                    first = route.rank + 1 if route.backward else 0
+                    dep = vector(put, KDA950_CP_FLAG_DIRECT_AG, pair, pos, first)
+                if pos == 1:
+                    # The source contributes B only. One logical AIV owns each head range.
+                    dep = vector(cube, KDA950_CP_FLAG_DIRECT_MERGE, [recv, workspace, state, suffix],
+                                 min(self.heads, pb.num_vecs))
+                elif pos > 1:
                     rec = self._record(route, cube, flags | KDA950_CP_FLAG_DIRECT_MERGE,
                                        [recv, workspace, state, suffix], ws_offset=offset)
                     done = pb.alloc_event(3 * pb.num_cubes)
@@ -609,6 +644,32 @@ def _conv_history_slot(
     return slot
 
 
+@lru_cache(maxsize=64)
+def _finalize_windows(blocks, seq_len, total_chunks, local_cu, split):
+    """Map each row range to the prefix of complete A3 chunks it needs."""
+    if not split or len(blocks) <= 1:
+        return (total_chunks,) * len(blocks)
+    cu = local_cu or (0, seq_len)
+    first = 0
+    doc = 0
+    ends = []
+    for block in blocks:
+        end = block.row_start + block.row_count
+        while cu[doc + 1] < end:
+            first += (cu[doc + 1] - cu[doc] + 63) // 64
+            doc += 1
+        ends.append(first + (end - cu[doc] + 63) // 64)
+    if ends[-1] != total_chunks:
+        raise ValueError("A3 windows must cover every sequence chunk")
+    return tuple(ends)
+
+
+def _projection_wave(width: int, cubes: int) -> int:
+    """Rows needed for one wave of 256 x 256 output tiles."""
+    columns = (width + 255) // 256
+    return 256 * ((cubes + columns - 1) // columns)
+
+
 def build_kda950_fwd_plan(
     *,
     num_cubes: int,
@@ -629,6 +690,9 @@ def build_kda950_fwd_plan(
     g_proj_k_in: int = 0,
     low_rank_hidden: int = 0,
     o_proj_blocks: tuple[Bf16ProjBlockSpec, ...] = (),
+    local_cu: tuple[int, ...] | None = None,
+    qkv_width: int = 0,
+    b_proj_width: int = 0,
     o_proj_n_out: int = 0,
     cp_size: int = 1,
     cp_mode: str = "auto",
@@ -658,10 +722,18 @@ def build_kda950_fwd_plan(
     policy = _pool_policy(cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads)
     if chunk is not None:
         store_final_state = chunk.final
+    if min(qkv_width, b_proj_width) < 0 or ((qkv_width or b_proj_width) and chunk is not None):
+        raise ValueError("QKV projection requires a positive input width and a full KDA layer")
     # CP exchanges a single contiguous range of heads.
-    eff_groups = 1 if is_cp or fold_beta else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
+    eff_groups = 1 if is_cp or fold_beta or qkv_width or b_proj_width else (2 if (head_groups >= 2 and num_heads >= 2 and num_heads % 2 == 0 and num_cubes >= 2) else 1)
     routes = _state_routes(state_spans, cp_size, cp_rank, cp_mode, 2 * num_cubes, backward=False)
-    num_scan_rounds = max((r.rounds for r in routes), default=0)
+    # In dense mode A3 uses seqLen for both head stride and tail masking.
+    # Keep the original single call for a short dense tail and for the MIX mover.
+    split_a3 = (chunk is None and not a3_use_aiv_mover
+                and (local_cu is not None if is_varlen else seq_len % 64 == 0))
+    step = 1024 if split_a3 else seq_len
+    blocks = o_proj_blocks or tuple(Bf16ProjBlockSpec(i, min(step, seq_len - i)) for i in range(0, seq_len, step))
+    chunk_ends = _finalize_windows(blocks, seq_len, total_chunks, local_cu, split_a3)
     cache_key = (
         chunk,
         conv_history,
@@ -683,7 +755,7 @@ def build_kda950_fwd_plan(
         bool(store_final_state),
         int(g_proj_k_in),
         int(low_rank_hidden),
-        o_proj_blocks,
+        o_proj_blocks, chunk_ends, qkv_width, b_proj_width,
         int(o_proj_n_out),
         int(cp_size),
         policy,
@@ -699,6 +771,18 @@ def build_kda950_fwd_plan(
         _FWD_PLAN_CACHE.move_to_end(cache_key)
         return cached
 
+    # Keep the main projection contiguous. Start a CP halo with one wave of
+    # 256x256 output tiles, folding any partial final wave into that tail.
+    tail_start = v_prefix = 0
+    if qkv_width and is_cp:
+        wave = _projection_wave(num_heads * 128, num_cubes)
+        tail_start = max(0, (seq_len // wave - 1) * wave)
+        # When only narrow projections follow V, start most of its convolution
+        # while Cube finishes V. Leave whole waves on both sides of the cut.
+        if (b_proj_width and low_rank_hidden and not fold_beta and qkv_width >= 4096
+                and num_heads * 128 >= 4096 and seq_len >= max(256 * num_cubes, 8 * wave)):
+            v_prefix = (5 * seq_len // (8 * wave)) * wave
+
     fuse_g_proj = g_proj_k_in > 0
     fuse_o_proj = len(o_proj_blocks) > 0 and o_proj_n_out > 0
 
@@ -713,8 +797,8 @@ def build_kda950_fwd_plan(
         next_buf += 2
     gate_start = next_buf
     if low_rank_hidden:
-        if fuse_g_proj or fuse_o_proj or low_rank_hidden < 0:
-            raise ValueError("Low-rank gates require separate output projection and no full-rank gate")
+        if fuse_g_proj or low_rank_hidden < 0:
+            raise ValueError("Low-rank gates require positive hidden width and no full-rank gate")
         # X, Fa, Fb, Ga, Gb, Fmid, Gmid.
         next_buf += 7
     cp_slots: tuple[int, ...] = ()
@@ -723,9 +807,18 @@ def build_kda950_fwd_plan(
         cp_slots = tuple(range(next_buf, next_buf + 6))
         next_buf += 6
 
+    qkv_start = next_buf
+    if qkv_width:
+        next_buf += 4
+    b_start = next_buf
+    if b_proj_width:
+        next_buf += 2
     raw_beta_slot = next_buf + (2 if chunk and not is_cp else 0)
     history_slot = _conv_history_slot(raw_beta_slot + int(bool(fold_beta)), conv_history, is_varlen, has_in_prefix, chunk)
-    n_proj_stages = int(bool(fold_beta)) + (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks)
+    n_proj_stages = int(bool(fold_beta)) + (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks) + len(blocks)
+    n_proj_stages += 2 * bool(v_prefix)
+    n_proj_stages += (6 + 3 * bool(tail_start)) * bool(qkv_width) + int(bool(b_proj_width))
+    num_scan_rounds = max((r.rounds for r in routes), default=0)
     summary_batches = _summary_batches(num_heads, num_cubes) if is_cp else ()
     n_cp_stages = (7 + len(summary_batches) + 3 * num_scan_rounds) if is_cp else 0
     est_tasks = (num_cubes * 3) * (6 + n_proj_stages + n_cp_stages) + 128
@@ -743,6 +836,38 @@ def build_kda950_fwd_plan(
     def _add_cp_gen_record(rec_bytes: bytes) -> int:
         cp_gen_records.append(len(pb.records))
         return pb.add_record(rec_bytes)
+
+    # Full-width output blocks keep the natural [S, H*128] stride and the complete K loop.
+    halo_ready = EVENT_INVALID_ID
+    branch_ready = []
+    if qkv_width:
+        width = num_heads * 128
+
+        def project(j: int, start: int, rows: int, done: int) -> None:
+            dst = (FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V)[j]
+            rec = pack_subtask_record(
+                kind=int(TaskType.TASK_MATMUL), flags=0, buf_indices=[qkv_start, qkv_start + 1 + j, dst],
+                extra_u64=[start * qkv_width * 2, 0, start * width * 2],
+                tiling_bytes=pack_bf16_gemm_tiling(m=rows, n=width, k=qkv_width, layout="NT"),
+            )
+            pb.add_cube_stage(task_type=TaskType.TASK_MATMUL, record_offset=pb.add_record(rec),
+                              cube_begin=0, cube_count=num_cubes, dep_event=EVENT_INVALID_ID, trig_event=done)
+
+        if is_cp:
+            halo_ready = pb.alloc_event(3 * num_cubes)
+            for j in range(3):
+                project(j, tail_start, seq_len - tail_start, halo_ready)
+        if tail_start or not is_cp:
+            # Each lane writes its halo rows before the corresponding projection body.
+            branch_ready = [pb.alloc_event(num_cubes) for _ in range(3)]
+            main = tail_start or seq_len
+            project(0, 0, main, branch_ready[0])
+            project(1, 0, main, branch_ready[1])
+            if v_prefix:
+                project(2, 0, v_prefix, branch_ready[2])
+                project(2, v_prefix, main - v_prefix, EVENT_INVALID_ID)
+            else:
+                project(2, 0, main, branch_ready[2])
 
     # Optional fused pure-BF16 G Proj: runs on all 32 idle AICs at t=0 CONCURRENTLY with ShortConvSilu on 64 AIVs!
     # Because G Proj precedes A1 on AIC, A1's completion transitively guarantees g_out is ready before GatedRMSNorm.
@@ -767,17 +892,32 @@ def build_kda950_fwd_plan(
             trig_event=EVENT_INVALID_ID,
         )
 
-    # Split the narrow A projections. F must be ready before A1, but G is only read after A3.
+    # F_B feeds A1. G is first consumed by Norm, so short G projections can
+    # run during the state exchange, after the outgoing summary is ready.
+    defer_ga = is_cp and seq_len <= 128 * num_cubes
+    # Two independent narrow outputs fit in one wave. F_B joins both sets
+    # of lanes, so A1 also observes all scalar beta logits.
+    pair = (defer_ga and low_rank_hidden == b_proj_width and b_proj_width >= 4096
+            and b_proj_width % 256 == 0 and not fold_beta and num_heads <= 128
+            and num_cubes % 2 == 0 and seq_len % 128 == 0 and seq_len <= 64 * num_cubes)
+    lanes = num_cubes // 2 if pair else num_cubes
     gates_ready = EVENT_INVALID_ID
+    if b_proj_width:
+        gates_ready = pb.alloc_event(num_cubes)
+        pb.gate_gemm((b_start, b_start + 1, raw_beta_slot if fold_beta else FWD_BUF_BETA),
+                     seq_len, num_heads * (128 if fold_beta else 1), b_proj_width, "NT", done=gates_ready, cube_count=lanes)
+    beta_ready = gates_ready
     if low_rank_hidden:
         x, fa, fb, ga, gb, fmid, gmid = range(gate_start, gate_start + 7)
-        split = max(1, num_cubes // 2)
-        remainder = max(1, num_cubes - split)
-        mids_ready = pb.alloc_event(split + remainder)
-        pb.gate_gemm((x, fa, fmid), seq_len, 128, low_rank_hidden, "NT",
-                     done=mids_ready, count=split)
-        pb.gate_gemm((x, ga, gmid), seq_len, 128, low_rank_hidden, "NT",
-                     done=mids_ready, begin=num_cubes - remainder, count=remainder)
+        mids_ready = beta_ready if pair else pb.alloc_event(num_cubes if defer_ga else 2 * num_cubes)
+        pb.gate_gemm((x, fa, fmid), seq_len, 128, low_rank_hidden, "NT", done=mids_ready,
+                     cube_begin=num_cubes - lanes, cube_count=lanes)
+        if not defer_ga:
+            pb.gate_gemm((x, ga, gmid), seq_len, 128, low_rank_hidden, "NT", done=mids_ready)
+        if v_prefix:
+            # Every Cube finishes V before Fa/Ga. Their join releases the V
+            # suffix alongside Fb, keeping the scalar beta projection clear.
+            branch_ready.append(mids_ready)
         gates_ready = pb.alloc_event(num_cubes if is_cp else 2 * num_cubes)
         pb.gate_gemm((fmid, fb, FWD_BUF_G), seq_len, num_heads * 128, 128, "NT",
                      dep=mids_ready, done=gates_ready)
@@ -796,7 +936,7 @@ def build_kda950_fwd_plan(
         group_specs.append((c0, num_cubes - c0, h0, num_heads - h0))
 
     ws_cursor = 0
-    a3_done_events: list[int] = []
+    norm_done = [pb.alloc_event(num_vecs) for _ in o_proj_blocks] if fuse_o_proj else []
     for cube_begin, cube_count, head_offset, head_count in group_specs:
         vec_begin = 2 * cube_begin
         vec_count = 2 * cube_count
@@ -835,7 +975,7 @@ def build_kda950_fwd_plan(
                 record_offset=halo_off,
                 vec_begin=vec_begin,
                 vec_count=vec_count,
-                dep_event=EVENT_INVALID_ID,
+                dep_event=halo_ready,
                 trig_event=ev_pre_conv,
             )
             if has_in_prefix:
@@ -852,30 +992,46 @@ def build_kda950_fwd_plan(
                 seq_len=seq_len,
                 seq_num=seq_num,
             )
-            sc_rec = pack_subtask_record(
-                kind=int(TaskType.TASK_KDA_CONV),
-                flags=sc_flags,
-                buf_indices=[
-                    FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V,
-                    FWD_BUF_W_CONV_Q, FWD_BUF_W_CONV_K, FWD_BUF_W_CONV_V,
-                    cu_slot, conv_state_slot, KDA950_INVALID_BUF,
-                    FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV, history_slot,
-                ],
-                extra_u64=[0, 0, 0, 0, 0, conv_history or 0],
-                tiling_bytes=sc_til,
-            )
-            sc_off = pb.add_record(sc_rec)
-            ev_conv = pb.alloc_event(vec_count)
-            pb.add_vec_stage(
-                task_type=TaskType.TASK_KDA_CONV,
-                record_offset=sc_off,
-                vec_begin=vec_begin,
-                vec_count=vec_count,
-                dep_event=ev_pre_conv,
-                trig_event=ev_conv,
-            )
+            # Long K and V projections can cover fewer Q/K convolution workers.
+            # The final V window still needs every AIV.
+            conv_deps = branch_ready or [ev_pre_conv]
+            workers = [vec_count] * len(conv_deps)
+            if is_cp and branch_ready and qkv_width >= 4096 and seq_len >= 256 * num_cubes:
+                workers[:-1] = [max(1, vec_count // 4)] * (len(workers) - 1)
+            ev_conv = pb.alloc_event(sum(workers))
+            previous = 0
+            for i, (conv_dep, active) in enumerate(zip(conv_deps, workers, strict=True)):
+                branch = min(i + 1, 3) if branch_ready else 0
+                start = v_prefix if i == 3 else 0
+                end = v_prefix if i == 2 and v_prefix else seq_len
+                # Newly active AIVs have not waited for the other Halo writers.
+                if branch and is_cp and active > previous:
+                    conv_dep = pb.alloc_event_pair(ev_pre_conv, conv_dep)
+                sc_rec = pack_subtask_record(
+                    kind=int(TaskType.TASK_KDA_CONV),
+                    flags=sc_flags,
+                    buf_indices=[
+                        FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V,
+                        FWD_BUF_W_CONV_Q, FWD_BUF_W_CONV_K, FWD_BUF_W_CONV_V,
+                        cu_slot, conv_state_slot, KDA950_INVALID_BUF,
+                        FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV, history_slot,
+                    ],
+                    extra_u64=[start, end - start, branch, 0, 0, conv_history or 0], tiling_bytes=sc_til,
+                )
+                sc_off = pb.add_record(sc_rec)
+                pb.add_vec_stage(
+                    task_type=TaskType.TASK_KDA_CONV,
+                    record_offset=sc_off,
+                    vec_begin=vec_begin,
+                    vec_count=active,
+                    dep_event=conv_dep,
+                    trig_event=ev_conv,
+                )
+                previous = active
 
         if fold_beta:
+            if b_proj_width:
+                ev_conv = pb.alloc_event_pair(ev_conv, beta_ready)
             folded = [FWD_BUF_Q_CONV, FWD_BUF_K_CONV, FWD_BUF_V_CONV]
             source = [FWD_BUF_Q, FWD_BUF_K, FWD_BUF_V] if chunk else folded
             ev_conv = _fold_beta(pb, [*source, raw_beta_slot, *folded], num_vecs, seq_len * num_heads,
@@ -927,7 +1083,7 @@ def build_kda950_fwd_plan(
             record_offset=a1_off,
             cube_begin=cube_begin,
             cube_count=cube_count,
-            dep_event=pb.alloc_event_pair(ev_conv, gates_ready) if low_rank_hidden else ev_conv,
+            dep_event=pb.alloc_event_pair(ev_conv, gates_ready) if low_rank_hidden or (b_proj_width and not fold_beta) else ev_conv,
             trig_event=ev_a1,
         )
 
@@ -968,10 +1124,14 @@ def build_kda950_fwd_plan(
             )
             # While AIV exchanges states, Cube expands G. A3 completion joins all Cube queues.
             if low_rank_hidden:
-                pb.gate_gemm((gmid, gb, FWD_BUF_G_OUT), seq_len, num_heads * 128, 128, "NT",
-                             dep=ev_pre_unpack)
+                g_ready = ev_pre_unpack
+                if defer_ga:
+                    g_ready = pb.alloc_event(num_cubes)
+                    pb.gate_gemm((x, ga, gmid), seq_len, 128, low_rank_hidden, "NT",
+                                 dep=ev_pre_unpack, done=g_ready)
+                pb.gate_gemm((gmid, gb, FWD_BUF_G_OUT), seq_len, num_heads * 128, 128, "NT", dep=g_ready)
 
-            if routes and routes[-1].direct and has_in_prefix:
+            if routes and routes[-1].direct and routes[-1].position > 1:
                 group_ws_max = max(group_ws_max, 3 * num_heads * 128 * 128 * 4)
             ev_pre_a2 = exchange.emit(ev_pre_unpack, base_cp_flags, FWD_BUF_WORKSPACE, offset=group_ws_off)
             if cp_rank > 0 and has_in_prefix:
@@ -1017,114 +1177,50 @@ def build_kda950_fwd_plan(
             trig_event=ev_a2,
         )
 
-        # 4. A3: chunk_kda_fwd_finalize (default pure AIC on 950DT; direct token-major output)
-        a3_til = pack_a3_tiling(
-            batch=1,
-            seq_num=seq_num,
-            seq_len=seq_len,
-            num_heads=head_count,
-            total_chunks=total_chunks,
-            num_cores=cube_count,
-            is_varlen=is_varlen,
-            output_sequence_major=True,
-            state_v_first=False,
-        )
-        a3_rec = pack_subtask_record(
-            kind=int(TaskType.TASK_KDA_FS_FWD_FINALIZE),
-            flags=KDA950_A3_FLAG_USE_AIV_MOVER if a3_use_aiv_mover else 0,
-            buf_indices=[
-                FWD_BUF_QG_SCALED, FWD_BUF_AQK, FWD_BUF_V_NEW, FWD_BUF_H,
-                cu_slot, ci_slot, FWD_BUF_O_CORE,
-            ],
-            extra_u64=[head_offset, num_heads],
-            tiling_bytes=a3_til,
-        )
-        a3_off = pb.add_record(a3_rec)
-        if a3_use_aiv_mover:
-            ev_a3 = pb.alloc_event(3 * cube_count)
-            pb.add_mix_stage(
-                task_type=TaskType.TASK_KDA_FS_FWD_FINALIZE,
-                record_offset=a3_off,
-                cube_begin=cube_begin,
-                cube_count=cube_count,
-                dep_event=ev_a2,
-                trig_event=ev_a3,
-            )
-        else:
-            ev_a3 = pb.alloc_event(cube_count)
-            pb.add_cube_stage(
-                task_type=TaskType.TASK_KDA_FS_FWD_FINALIZE,
-                record_offset=a3_off,
-                cube_begin=cube_begin,
-                cube_count=cube_count,
-                dep_event=ev_a2,
-                trig_event=ev_a3,
-            )
-        a3_done_events.append(ev_a3)
-
-        # 5a. Per-group GatedRMSNorm when OutProj is not fused
-        if not fuse_o_proj and chunk is None:
+        # A chunk crossing a block boundary is computed once, before the earlier Norm.
+        first_chunk = 0
+        ev_a3 = EVENT_INVALID_ID
+        for index, (block, end_chunk) in enumerate(zip(blocks, chunk_ends, strict=True)):
+            if end_chunk > first_chunk:
+                a3_til = pack_a3_tiling(
+                    batch=1, seq_num=seq_num, seq_len=seq_len, num_heads=head_count,
+                    total_chunks=end_chunk - first_chunk, num_cores=cube_count, is_varlen=is_varlen,
+                    output_sequence_major=True, state_v_first=False,
+                )
+                a3_rec = pack_subtask_record(
+                    kind=int(TaskType.TASK_KDA_FS_FWD_FINALIZE),
+                    flags=KDA950_A3_FLAG_USE_AIV_MOVER if a3_use_aiv_mover else 0,
+                    buf_indices=[FWD_BUF_QG_SCALED, FWD_BUF_AQK, FWD_BUF_V_NEW, FWD_BUF_H,
+                                 cu_slot, ci_slot, FWD_BUF_O_CORE],
+                    extra_u64=[head_offset, num_heads, first_chunk], tiling_bytes=a3_til,
+                )
+                ev_a3 = pb.alloc_event((3 if a3_use_aiv_mover else 1) * cube_count)
+                emit = pb.add_mix_stage if a3_use_aiv_mover else pb.add_cube_stage
+                emit(task_type=TaskType.TASK_KDA_FS_FWD_FINALIZE, record_offset=pb.add_record(a3_rec),
+                     cube_begin=cube_begin, cube_count=cube_count, dep_event=ev_a2, trig_event=ev_a3)
+                first_chunk = end_chunk
+            if chunk is not None:
+                continue
             rn_til = pack_gated_rmsnorm_tiling(
-                head_offset=head_offset,
-                head_count=head_count,
-                total_heads=num_heads,
-                seq_len=seq_len,
-                rms_eps=rms_norm_eps,
-                row_start=0,
-                row_count=seq_len,
+                head_offset=head_offset, head_count=head_count, total_heads=num_heads,
+                seq_len=seq_len, rms_eps=rms_norm_eps, row_start=block.row_start, row_count=block.row_count,
             )
             rn_rec = pack_subtask_record(
-                kind=int(TaskType.TASK_KDA_NORM),
-                flags=0,
+                kind=int(TaskType.TASK_KDA_NORM), flags=0,
                 buf_indices=[FWD_BUF_O_CORE, FWD_BUF_G_OUT, FWD_BUF_O_NORM_W, FWD_BUF_OUT, FWD_BUF_O_RSTD],
                 tiling_bytes=rn_til,
             )
-            rn_off = pb.add_record(rn_rec)
             pb.add_vec_stage(
-                task_type=TaskType.TASK_KDA_NORM,
-                record_offset=rn_off,
-                vec_begin=vec_begin,
-                vec_count=vec_count,
-                dep_event=ev_a3,
-                trig_event=EVENT_INVALID_ID,
+                task_type=TaskType.TASK_KDA_NORM, record_offset=pb.add_record(rn_rec),
+                vec_begin=vec_begin, vec_count=vec_count, dep_event=ev_a3,
+                trig_event=norm_done[index] if fuse_o_proj else EVENT_INVALID_ID,
             )
 
-    # 5b. Token-block pipelined GatedRMSNorm (pure AIV) -> OutProj (pure-AIC BF16 GEMM)
+    # Each O projection consumes every head, including the other group's Norm output.
     if fuse_o_proj:
         wo_slot, y_out_slot = o_proj_slots
         proj_dim = num_heads * 128
-        a3_all_ev = (
-            a3_done_events[0]
-            if len(a3_done_events) == 1
-            else pb.alloc_event_pair(a3_done_events[0], a3_done_events[1])
-        )
-        for blk in o_proj_blocks:
-            rn_til = pack_gated_rmsnorm_tiling(
-                head_offset=0,
-                head_count=num_heads,
-                total_heads=num_heads,
-                seq_len=seq_len,
-                rms_eps=rms_norm_eps,
-                row_start=blk.row_start,
-                row_count=blk.row_count,
-            )
-            rn_rec = pack_subtask_record(
-                kind=int(TaskType.TASK_KDA_NORM),
-                flags=0,
-                buf_indices=[FWD_BUF_O_CORE, FWD_BUF_G_OUT, FWD_BUF_O_NORM_W, FWD_BUF_OUT, FWD_BUF_O_RSTD],
-                tiling_bytes=rn_til,
-            )
-            rn_off = pb.add_record(rn_rec)
-            ev_rn = pb.alloc_event(num_vecs)
-            pb.add_vec_stage(
-                task_type=TaskType.TASK_KDA_NORM,
-                record_offset=rn_off,
-                vec_begin=0,
-                vec_count=num_vecs,
-                dep_event=a3_all_ev,
-                trig_event=ev_rn,
-            )
-
+        for blk, ev_rn in zip(o_proj_blocks, norm_done, strict=True):
             o_til = pack_bf16_gemm_tiling(
                 m=blk.row_count, n=o_proj_n_out, k=proj_dim, layout="NT", output_bytes=2,
             )
@@ -1264,7 +1360,77 @@ _BWD_PLAN_CACHE_LIMIT = 128
 def clear_bwd_plan_cache() -> None:
     """Clear cached 950DT backward schedule plans."""
     _BWD_PLAN_CACHE.clear()
+    _state_routes.cache_clear()
+    _pool_policy.cache_clear()
     _compile_schedule.cache_clear()
+
+
+def _input_gradients(
+    pb: _PlanBuilder, sources: list[tuple[int, int]], first: int, x: int, acc: int, scratch: int,
+    ready: int, rows: int, width: int, low_rank: bool, need_dx: bool, weight_grads: tuple[bool, ...],
+) -> None:
+    """Accumulate in eager reverse order. Overlap each AIV add with its independent dW."""
+    elements = rows * width
+    partial_offset = elements if low_rank or scratch == acc else 0
+    have_acc = low_rank or scratch != acc
+    dw = first + len(sources)
+
+    # A long, wide dW can cover one AIV per Cube doing the ordered adds.
+    # Limit their concurrent GM traffic only when all three dWs are present.
+    wide = len(sources) >= 3 and min(width, sources[0][1]) >= 4096
+    throttle = wide and rows >= 128 * pb.num_cubes and all(weight_grads[:3])
+    add_workers = pb.num_cubes if throttle else pb.num_vecs
+
+    def add(offset: int, dep: int) -> int:
+        done = pb.alloc_event(add_workers)
+        rec = pack_subtask_record(kind=int(TaskType.TASK_ADD_CUSTOM), flags=0,
+                                  buf_indices=[acc, scratch], extra_u64=[elements, offset])
+        pb.add_vec_stage(task_type=TaskType.TASK_ADD_CUSTOM, record_offset=pb.add_record(rec),
+                         vec_begin=0, vec_count=add_workers, dep_event=dep, trig_event=done)
+        return done
+
+    def weight_gradient(i: int) -> None:
+        # One packed destination keeps CP + dual gates + channel beta within 88 slots.
+        grad, channels = sources[i]
+        dw_offset = sum(n for _, n in sources[:i]) * width * 2
+        pb.gate_gemm((grad, x, dw), channels, width, rows, "TN",
+                     dep=EVENT_INVALID_ID if need_dx else ready, output_offset=dw_offset)
+
+    # With two scratch planes, B_dX can reuse dXg after the F+G add.
+    # Keep the Q and B adds ordered and cover both with the larger Q_dW.
+    early_beta = low_rank and len(sources) == 4 and need_dx and weight_grads[0]
+    release = EVENT_INVALID_ID
+    # The caller used to create beta before invoking the QKV-fused module.
+    # Autograd therefore adds its dX after the V, K, Q contributions.
+    order = [2, 1, 0] if len(sources) >= 3 else []
+    if len(sources) in (1, 4):
+        order.append(len(sources) - 1)
+    for i in order:
+        grad, channels = sources[i]
+        if need_dx:
+            # Every AIC has already finished its F/G tasks before it signals this event.
+            done = pb.alloc_event(pb.num_cubes)
+            dep = ready if release == EVENT_INVALID_ID else release
+            offset = partial_offset if have_acc else 0
+            pb.gate_gemm((grad, first + i, scratch), rows, width, channels, "NN",
+                         dep=dep, done=done, output_offset=offset * 2)
+            if low_rank and i == order[0]:
+                done = add(0, done)
+            if early_beta and i == 0:
+                # Q_dX waited for Add_K, so plane zero has already been released.
+                q_done = add(offset, done)
+                beta_done = pb.alloc_event(pb.num_cubes)
+                dbeta, beta_width = sources[3]
+                pb.gate_gemm((dbeta, first + 3, scratch), rows, width, beta_width, "NN", done=beta_done)
+                add(0, pb.alloc_event_pair(q_done, beta_done))
+                weight_gradient(0)
+                if weight_grads[3]:
+                    weight_gradient(3)
+                return
+            release = add(offset, done) if have_acc else done
+            have_acc = True
+        if weight_grads[i]:
+            weight_gradient(i)
 
 
 def build_kda950_bwd_plan(
@@ -1284,6 +1450,11 @@ def build_kda950_bwd_plan(
     o_proj_n_out: int = 0,
     g_proj_k_in: int = 0,
     low_rank_hidden: int = 0,
+    input_width: int = 0,
+    project_qkv: bool = False,
+    project_beta: bool = False,
+    need_dx: bool = True,
+    weight_grads: tuple[bool, ...] = (),
     head_groups: int = 2,
     cp_size: int = 1,
     cp_mode: str = "auto",
@@ -1301,6 +1472,9 @@ def build_kda950_bwd_plan(
     conv_history: int | None = None,
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
+    projections = 3 * int(project_qkv) + int(project_beta)
+    if projections and (input_width <= 0 or chunk is not None or len(weight_grads) != projections):
+        raise ValueError("Input projections require the hidden width and one gradient flag per weight")
     is_cp = int(cp_size) > 1
     external_step = chunk is not None and chunk.external_step
     if fold_beta not in (0, 1, 2) or (external_step and fold_beta):
@@ -1314,7 +1488,6 @@ def build_kda950_bwd_plan(
             raise ValueError("Explicit boundary states require CP1")
     policy = _pool_policy(cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads)
     routes = _state_routes(state_spans, cp_size, cp_rank, cp_mode, 2 * num_cubes, backward=True)
-    num_scan_rounds = max((r.rounds for r in routes), default=0)
     eff_first_seg_end = int(first_seg_end) if (is_cp and first_seg_end > 0) else int(seq_len)
     # The short-suffix epilogue reconstructs K/V with a zero convolution
     # history. External states always use the ordinary KDA derivative.
@@ -1346,7 +1519,7 @@ def build_kda950_bwd_plan(
         short_prefix,
         int(o_proj_n_out),
         int(g_proj_k_in),
-        int(low_rank_hidden),
+        int(low_rank_hidden), input_width, project_qkv, project_beta, need_dx, weight_grads,
         int(cp_size),
         policy,
         routes,
@@ -1377,8 +1550,8 @@ def build_kda950_bwd_plan(
         next_buf += 4
     gate_start = next_buf
     if low_rank_hidden:
-        if fuse_g_proj or fuse_o_proj or low_rank_hidden < 0:
-            raise ValueError("Low-rank gates require separate output projection and no full-rank gate")
+        if fuse_g_proj or low_rank_hidden < 0:
+            raise ValueError("Low-rank gates require positive hidden width and no full-rank gate")
         # X, Fa, Fb, Ga, Gb, Fmid, Gmid. Backward also needs four dW, two dX and two dMid.
         next_buf += 15
     cp_slots: tuple[int, ...] = ()
@@ -1388,6 +1561,7 @@ def build_kda950_bwd_plan(
         next_buf += 7
 
     num_vecs = 2 * num_cubes
+    num_scan_rounds = max((r.rounds for r in routes), default=0)
     summary_batches = _summary_batches(num_heads, num_cubes) if is_cp else ()
     n_cp_stages = (9 + len(summary_batches) + 3 * num_scan_rounds) if is_cp else 0
     raw_beta_slot = next_buf + (3 if chunk and not is_cp else 0)
@@ -1397,6 +1571,17 @@ def build_kda950_bwd_plan(
         est_tasks += 3 * num_vecs
     if low_rank_hidden:
         est_tasks += 8 * num_cubes
+    # Divide independent output tiles, never the reduction axis. All groups use the same physical Cubes.
+    split_dwo = (project_qkv and is_recompute and fuse_o_proj and o_proj_n_out % 256 == 0
+                 and proj_dim % 256 == 0 and (o_proj_n_out // 256 * (proj_dim // 256)) % (2 * num_cubes) == 0)
+    wide_cp = is_cp and split_dwo and min(o_proj_n_out, proj_dim) >= 4096 and seq_len >= 256 * num_cubes
+    early_conv = wide_cp and low_rank_hidden > 0
+    # On long packed sequences, leave two groups to cover ConvGrad before
+    # the narrow F gradients. Eight output waves map to three, three and two.
+    cover_conv_grad = early_conv and is_varlen and not fold_beta
+    dwo_groups = 3 if cover_conv_grad else (2 if split_dwo else 1)
+    est_tasks += (dwo_groups - 1) * num_cubes
+    est_tasks += projections * (2 * num_cubes + num_vecs) + num_vecs
     est_events = (32 + n_cp_stages * 2) * ATOMIC_ADD_VALUE_LEN
     pb = _PlanBuilder(num_cubes=num_cubes, max_tasks=est_tasks, max_events=max(2048, est_events))
 
@@ -1431,6 +1616,13 @@ def build_kda950_bwd_plan(
         if not defer_a:
             gate_a_backward(branch, mid_ready)
 
+    def output_weight_group(group: int) -> None:
+        pb.add_cube_stage(
+            task_type=TaskType.TASK_MATMUL, record_offset=pb.add_record(dwo_rec),
+            cube_begin=0, cube_count=num_cubes, lane_offset=group * num_cubes,
+            logical_count=dwo_groups * num_cubes, dep_event=EVENT_INVALID_ID, trig_event=EVENT_INVALID_ID,
+        )
+
     # Wave B0a/B0b: Optional fused BF16 OutProjBwd on AIC
     ev_do_norm = EVENT_INVALID_ID
     if fuse_o_proj:
@@ -1455,7 +1647,6 @@ def build_kda950_bwd_plan(
             trig_event=ev_do_norm,
         )
         # dW_o = d_y^T @ out_norm (TN: [o_proj_n_out, proj_dim] = [o_proj_n_out, S] @ [S, proj_dim])
-        # Queued right after d_out_norm on AIC -> runs CONCURRENTLY with GatedRMSNormBwd on 64 AIVs!
         dwo_til = pack_bf16_gemm_tiling(m=o_proj_n_out, n=proj_dim, k=seq_len, layout="TN", output_bytes=2)
         dwo_rec = pack_subtask_record(
             kind=int(TaskType.TASK_MATMUL),
@@ -1464,15 +1655,9 @@ def build_kda950_bwd_plan(
             extra_u64=[0, 0, 0],
             tiling_bytes=dwo_til,
         )
-        dwo_off = pb.add_record(dwo_rec)
-        pb.add_cube_stage(
-            task_type=TaskType.TASK_MATMUL,
-            record_offset=dwo_off,
-            cube_begin=0,
-            cube_count=num_cubes,
-            dep_event=EVENT_INVALID_ID,
-            trig_event=EVENT_INVALID_ID,
-        )
+        # Use the same placement on every rank. CP receive latency
+        # cannot cover a full dW on the critical rank, while NormGrad needs work here.
+        output_weight_group(0)
 
     # Wave B0: GatedRMSNormBwd (pure AIV, 64 workers)
     rn_bwd_til = pack_gated_rmsnorm_tiling(
@@ -1522,19 +1707,25 @@ def build_kda950_bwd_plan(
             tiling_bytes=sc_til,
         )
         sc_off = pb.add_record(sc_rec)
-        ev_r0 = pb.alloc_event(num_vecs)
+        workers = num_cubes if wide_cp else num_vecs
+        if early_conv:
+            workers = max(1, num_cubes // 2)
+        ev_r0 = pb.alloc_event(workers)
         pb.add_vec_stage(
             task_type=TaskType.TASK_KDA_CONV,
             record_offset=sc_off,
             vec_begin=0,
-            vec_count=num_vecs,
+            vec_count=workers,
             dep_event=ready,
             trig_event=ev_r0,
         )
         return ev_r0
 
     if is_recompute:
-        # In recompute mode with fused g_proj, dX_g can overlap with Wave R0 (ShortConvSilu) on idle AICs!
+        # Saved Q/K/V and the CP halo are ready at entry. Start the convolution
+        # alongside O_dX, leaving bandwidth for O_dW and the narrow G gradients.
+        conv_dest = raw_qkv if fold_beta else folded_qkv
+        ev_r0 = recompute_conv(conv_dest, EVENT_INVALID_ID) if early_conv else EVENT_INVALID_ID
         if low_rank_hidden or fuse_g_proj:
             ev_norm_done = pb.alloc_event(num_vecs)
             pb.add_vec_stage(
@@ -1571,9 +1762,8 @@ def build_kda950_bwd_plan(
                 dep_event=ev_do_norm,
                 trig_event=EVENT_INVALID_ID,
             )
-        ev_r0 = EVENT_INVALID_ID
-        if chunk is None:
-            ev_r0 = recompute_conv(raw_qkv if fold_beta else folded_qkv, ev_r0)
+        if chunk is None and not early_conv:
+            ev_r0 = recompute_conv(conv_dest, EVENT_INVALID_ID)
         if fold_beta:
             ev_r0 = _fold_beta(pb, [*raw_qkv, raw_beta_slot, *folded_qkv], num_vecs, seq_len * num_heads,
                                qk_norm_eps, fold_beta, ev_r0)
@@ -1737,7 +1927,7 @@ def build_kda950_bwd_plan(
             else:
                 gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_pre_unpack)
 
-        if routes and routes[-1].direct and has_out_suffix:
+        if routes and routes[-1].direct and routes[-1].position > 1:
             ws_bytes = max(ws_bytes, 3 * num_heads * 128 * 128 * 4)
         ev_pre_a5 = exchange.emit(ev_pre_unpack, bwd_cp_flags, BWD_BUF_WORKSPACE, tail=short_suffix)
         if (cp_rank + 1 < cp_size) and has_out_suffix:
@@ -1975,7 +2165,7 @@ def build_kda950_bwd_plan(
                 tiling_bytes=conv_bwd_til,
             )
             red_off = pb.add_record(red_rec)
-            ev_local_grads = pb.alloc_event(num_vecs) if is_cp else EVENT_INVALID_ID
+            ev_local_grads = pb.alloc_event(num_vecs) if is_cp or projections else EVENT_INVALID_ID
             pb.add_vec_stage(
                 task_type=TaskType.TASK_KDA_FS_PARAM_REDUCE,
                 record_offset=red_off,
@@ -2006,7 +2196,7 @@ def build_kda950_bwd_plan(
             tiling_bytes=conv_bwd_til,
         )
         conv_bwd_off = pb.add_record(conv_bwd_rec)
-        ev_local_grads = pb.alloc_event(num_vecs) if is_cp else EVENT_INVALID_ID
+        ev_local_grads = pb.alloc_event(num_vecs) if is_cp or projections else EVENT_INVALID_ID
         pb.add_vec_stage(
             task_type=TaskType.TASK_KDA_CONV_GRAD,
             record_offset=conv_bwd_off,
@@ -2205,19 +2395,23 @@ def build_kda950_bwd_plan(
         )
         cp_halo_gen_index = len(cp_gen_records)
         halo_bwd_off = _add_cp_gen_record(halo_bwd_rec)
+        halo_done = pb.alloc_event(num_vecs - halo_vec_begin) if projections else EVENT_INVALID_ID
         pb.add_vec_stage(
             task_type=TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD,
             record_offset=halo_bwd_off,
             vec_begin=halo_vec_begin,
             vec_count=num_vecs - halo_vec_begin,
             dep_event=(ev_conv_bwd if fuse_param_pack and not short_suffix else ev_local_grads),
-            trig_event=EVENT_INVALID_ID,
+            trig_event=halo_done,
         )
 
     # A6 produces the F derivative. Only single-device save still needs G here.
     if low_rank_hidden:
         if not is_recompute and not is_cp:
             gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_a6)
+        if cover_conv_grad:
+            output_weight_group(1)
+            output_weight_group(2)
         gate_backward(0, BWD_BUF_DG_OUT, ev_a6)
 
     # Wave B4 (AIC, concurrent with AIV tail): optional fused pure-BF16 G Proj backward (dX_g + dW_g)
@@ -2260,5 +2454,29 @@ def build_kda950_bwd_plan(
             dep_event=EVENT_INVALID_ID,
             trig_event=EVENT_INVALID_ID,
         )
+
+    if split_dwo and not cover_conv_grad:
+        output_weight_group(1)
+
+    if projections:
+        # CP HaloGrad adds to the last three dQ/dK/dV rows. A short suffix can
+        # also repair dbeta there. In the split tail both queues must finish.
+        ready = ev_local_grads
+        if is_cp:
+            ready = pb.alloc_event_pair(ev_local_grads, halo_done) if fuse_param_pack and not short_suffix else halo_done
+        first = raw_beta_slot + int(bool(fold_beta))
+        if low_rank_hidden:
+            x, acc, scratch = gate_start, gate_start + 11, gate_start + 12
+        else:
+            x = g_proj_slots[0] if fuse_g_proj else first
+            first += int(not fuse_g_proj)
+            acc = g_proj_slots[2] if fuse_g_proj else first + projections + 1
+            scratch = first + projections + 1
+        sources = [(BWD_BUF_DQ_OUT, proj_dim), (BWD_BUF_DK_OUT, proj_dim),
+                   (BWD_BUF_DV_OUT, proj_dim)] if project_qkv else []
+        if project_beta:
+            sources.append((BWD_BUF_DBETA_OUT, proj_dim if fold_beta else num_heads))
+        _input_gradients(pb, sources, first, x, acc, scratch, ready, seq_len, input_width,
+                         low_rank_hidden > 0, need_dx, weight_grads)
 
     return finish()
