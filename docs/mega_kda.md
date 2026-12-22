@@ -68,7 +68,7 @@ y = layer(None, None, None, None, None,
           o_proj_weight=wo, cu_seqlens=meta)
 ```
 
-若要优先复现外部 B 投影的数值路径，先计算 BF16 logits，再传入 `beta`。不要在外部做 sigmoid。QKV、双低秩 F/G 和 O 仍可融合。
+若希望保持 B 的原生矩阵乘实现，可以先计算 BF16 logits，再传入 `beta`。不要在外部做 sigmoid。QKV、双低秩 F/G 和 O 仍可融合。
 
 ```python
 beta = torch.mm(x, wb.T)  # x 为二维 [S, K]
@@ -91,7 +91,11 @@ y = layer(None, None, None, None, beta,
 已在外部生成衰减门 `g` 时，提供 `g_out` 或同时提供 `hidden_states` 和 `g_proj_weight`，两种方式互斥。
 后者融合 G 投影，输入宽度为 K，权重形状为 `[H*D, K]`。
 可选的 `o_proj_weight` 为 `[N, H*D]`，将返回值的最后一维变为 N。
-构造时可设 `use_cann_tiling=True`，在首次上传计划时查询 CANN MatMulV3 的 BF16 分块。需要可用的 eager TBE 环境。仅将支持的完整 K 轴基本块映射到 Blaze，保留已有的窄矩阵特化。切 K、需要额外工作区或未知模板沿用默认策略。默认关闭。
+**复用原生 B 投影的归约顺序**。构造时设置 `use_cann_tiling=True`，并按上面的全融合示例传入 `b_proj_weight`。此选项默认关闭，需要可用的 eager TBE 环境。
+
+- 标量 beta 的投影和权重梯度分别查询 CANN MatMulV3。匹配单轮 Stream-K 模板时，Cube 按原生 K 分段生成 FP32 部分和，Vector 按原顺序归并后舍入到 BF16。B 的输入梯度仍走完整 K。该路径会用到每个 Cube 256 KiB 的临时空间，前向与 Prepare 复用，反向单独预留。
+- 单卡 token 数按 16 行不对齐时，标量 B 的权重梯度在核外用原生矩阵乘计算。前向和输入梯度保持融合。显式卷积初态的例外见下文。
+- 其余投影可以复用兼容的完整 K 基本块。未知模板或不兼容的 Stream-K 几何沿用完整 K 路径，可能与核外舍入顺序不同。对齐要求严格时，应核对目标版本、输入形状和计算图，必要时保留核外 B。
 训练支持 `save` 和 `recompute`。关闭梯度或没有任何可求导输入和参数时使用推理路径。
 
 **可选的 Q/K/V 卷积初态**
