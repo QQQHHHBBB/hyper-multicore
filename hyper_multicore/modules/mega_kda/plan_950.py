@@ -722,6 +722,8 @@ def build_kda950_fwd_plan(
     policy = _pool_policy(cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads)
     if chunk is not None:
         store_final_state = chunk.final
+    if conv_history is not None and (qkv_width or b_proj_width):
+        raise ValueError("Project QKV and beta before the initial_state convolution")
     if min(qkv_width, b_proj_width) < 0 or ((qkv_width or b_proj_width) and chunk is not None):
         raise ValueError("QKV projection requires a positive input width and a full KDA layer")
     # CP exchanges a single contiguous range of heads.
@@ -1470,6 +1472,8 @@ def build_kda950_bwd_plan(
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     projections = 3 * int(project_qkv) + int(project_beta)
+    if conv_history is not None and projections:
+        raise ValueError("Project QKV and beta before the initial_state convolution")
     if projections and (input_width <= 0 or chunk is not None or len(weight_grads) != projections):
         raise ValueError("Input projections require the hidden width and one gradient flag per weight")
     is_cp = int(cp_size) > 1

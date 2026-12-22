@@ -661,3 +661,35 @@ def test_beta_gradient_optional_outputs(train_q, train_beta, need_dx):
         assert count(adds[-1].dep & ~plan.EVENT_PAIR_FLAG) == (adds[-2].trigger, beta[0].trigger)
     elif need_dx:
         assert beta[0].dep == adds[-2].trigger
+
+
+@cpu_test
+def test_cp_summary_batch_coverage():
+    """Keep the source branch's MIX worker count, including a partial final batch."""
+    assert plan._summary_batches(16, 32) == ((0, 16, 32),)
+    both = ((0, 32, 32), (32, 32, 32))
+    assert plan._summary_batches(64, 32) == both
+    assert plan._summary_batches(80, 32) == (*both, (64, 16, 16))
+
+
+@cpu_test
+def test_projection_with_document_history():
+    """Regular autograd retains all projection gradients and skips empty documents."""
+    def tensor(*shape):
+        return torch.ones(shape, dtype=torch.bfloat16, requires_grad=True)
+
+    with patch.object(kda, "_detect_num_cube_cores", return_value=32), \
+         patch.object(torch.accelerator, "current_stream", return_value=SimpleNamespace(stream_id=0)), \
+         patch.object(kda, "mega_kda_950_op"):
+        layer = kda.MegaKda(num_heads=2, device="cpu", save_mode="recompute")
+        x, wb, wo = tensor(64, 384), tensor(2, 384), tensor(256, 256)
+        qkv = tuple(tensor(256, 384) for _ in range(3))
+        gates = (tensor(128, 384), tensor(256, 128), tensor(128, 384), tensor(256, 128))
+        history = torch.ones(3, 3, 4, 256, requires_grad=True)
+        out = layer(None, None, None, None, None, hidden_states=x, cu_seqlens=(0, 32, 32, 64),
+                    initial_state=history, qkv_proj_weights=qkv, b_proj_weight=wb,
+                    low_rank_gate_weights=gates, o_proj_weight=wo)
+        assert out.shape == (64, 256)
+        out.sum().backward()
+        assert all(t.grad.shape == t.shape for t in (x, wb, wo, *qkv, *gates, history))
+        assert not history.grad[1].count_nonzero()
