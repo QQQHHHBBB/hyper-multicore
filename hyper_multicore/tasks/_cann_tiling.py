@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Call the registered CANN Dense MXFP8 tiler from the eager task builder."""
+"""Call registered CANN matrix tilers from the eager task builder."""
 
+from contextlib import contextmanager
 import ctypes
 from functools import lru_cache
 from hashlib import sha1
 from importlib import import_module
 import json
 import os
+import struct
+from threading import RLock
 
 
 _OP = "QuantBatchMatmulV3"
@@ -140,3 +143,57 @@ def quant_batch_matmul_tiling(inputs, output, attrs):
         if tiler is not None:
             return tiler.tile(tbe, inputs, output, attrs, options)
     return tbe.do_op_tiling(_OP, {}, inputs, [output], attrs=attrs)
+
+
+_PLATFORM_LOCK = RLock()
+
+
+@contextmanager
+def compile_platform(device, cubes):
+    """Read platform attributes lazily from the active NPU."""
+    # Keep CANN and Torch imports lazy for CPU-only planning.
+    import torch  # pylint: disable=import-outside-toplevel
+    from tbe.common import platform  # pylint: disable=import-outside-toplevel
+
+    with _PLATFORM_LOCK, torch.npu.device(device):
+        # The TBE compile platform is process-wide, separate from the runtime device.
+        current = tuple(platform.get_soc_spec(name) for name in ("SOC_VERSION", "AICORE_TYPE", "CORE_NUM"))
+        target = (torch.npu.get_device_name(device), "AiCore", cubes)
+        if target == current:
+            yield
+            return
+        try:
+            platform.set_current_compile_soc_info(*target)
+            yield
+        finally:
+            platform.set_current_compile_soc_info(*current)
+
+
+def bf16_matmul_tile(m, n, k, layout, cubes):
+    """Read a MatMulV3 basic output tile under an active compile_platform scope."""
+    tbe = import_module("tbe.common.utils.op_tiling")
+    ta, tb = layout[0] == "T", layout[1] == "T"
+
+    def tensor(shape):
+        return dict(shape=shape, ori_shape=shape, format="ND", ori_format="ND", dtype="bfloat16")
+
+    inputs = [tensor((k, m) if ta else (m, k)), tensor((n, k) if tb else (k, n)), None, None]
+    attrs = [dict(name=name, dtype=dtype, value=value) for name, dtype, value in (
+        ("transpose_x1", "bool", ta), ("transpose_x2", "bool", tb),
+        ("offset_x", "int", 0), ("enable_hf32", "int", 1),
+    )]
+    result = tbe.do_op_tiling("MatMulV3", {}, inputs, [tensor((m, n))], attrs=attrs)
+    return _full_k_tile(result, m, n, k, layout, cubes)
+
+
+def _full_k_tile(result, m, n, k, layout, cubes):
+    # arch35 MatMulV3BasicTilingData. Stream-K, separate reductions and alternate
+    # template ABIs cannot be replayed by a full-K Blaze worker.
+    data = result["tiling_data"]
+    if (result["tiling_key"] != {"NN": 2, "NT": 66, "TN": 18}[layout] or len(data) != 92
+            or result["block_dim"] != cubes or any(result["workspaces"]) or result["schedule_mode"] != 0):
+        return None
+    fields = struct.unpack_from("<11I", data)
+    if fields[:4] != (cubes, m, n, k) or fields[10] != k:
+        return None
+    return fields[7:10]
