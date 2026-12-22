@@ -793,8 +793,9 @@ class MegaKda(_KdaRuntime):
         # Optional fused pure-BF16 G Proj (runs on idle AICs concurrently with ShortConvSilu)
         g_proj_k_in = 0
         g_proj_extra_bufs: list[torch.Tensor] = []
-        if hidden_states2d is not None and g_proj_weight is not None:
-            hs2d = hidden_states2d.contiguous()
+        # Share one physical input even when X is a strided model-parallel view.
+        hs2d = hidden_states2d.contiguous() if hidden_states2d is not None else None
+        if hs2d is not None and g_proj_weight is not None:
             wg = g_proj_weight.contiguous()
             g_out2d = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
             g_proj_k_in = int(hs2d.shape[1])
@@ -806,7 +807,7 @@ class MegaKda(_KdaRuntime):
             g2d = q2d.new_empty((seq_len, proj_dim))
             g_out2d = torch.empty_like(g2d)
             mids = (q2d.new_empty((seq_len, self.head_dim)), q2d.new_empty((seq_len, self.head_dim)))
-            gate_bufs = [hidden_states2d.contiguous(), *(w.contiguous() for w in gate_weights), *mids]
+            gate_bufs = [hs2d, *(w.contiguous() for w in gate_weights), *mids]
         if g_out2d is None or g2d is None:
             raise ValueError("MegaKda requires both gates or their projections")
 
@@ -989,9 +990,9 @@ class MegaKda(_KdaRuntime):
             *cp_extra_bufs,
         ]
         if qkv_weights:
-            buffers.extend(t.contiguous() for t in (hidden_states2d, *qkv_weights))
+            buffers.extend((hs2d, *(t.contiguous() for t in qkv_weights)))
         if b_proj_weight is not None:
-            buffers.extend((hidden_states2d.contiguous(), b_proj_weight.contiguous()))
+            buffers.extend((hs2d, b_proj_weight.contiguous()))
         if fold_beta:
             buffers.append(beta2d.contiguous())
         if history is not None:

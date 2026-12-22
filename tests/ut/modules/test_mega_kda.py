@@ -693,3 +693,23 @@ def test_projection_with_document_history():
         out.sum().backward()
         assert all(t.grad.shape == t.shape for t in (x, wb, wo, *qkv, *gates, history))
         assert not history.grad[1].count_nonzero()
+
+
+@cpu_test
+def test_shared_strided_projection_input():
+    """All projection records bind one contiguous copy of a strided input."""
+    x = torch.ones(64, 768, dtype=torch.bfloat16)[:, ::2]
+    qkv = tuple(torch.ones(256, 384, dtype=x.dtype) for _ in range(3))
+    wb = torch.ones(2, 384, dtype=x.dtype)
+    gates = tuple(torch.ones(shape, dtype=x.dtype) for shape in ((128, 384), (256, 128)) * 2)
+    with patch.object(kda, "_detect_num_cube_cores", return_value=32), \
+         patch.object(torch.accelerator, "current_stream", return_value=SimpleNamespace(stream_id=0)), \
+         patch.object(kda, "mega_kda_950_op") as launch, torch.no_grad():
+        layer = kda.MegaKda(num_heads=2, device="cpu")
+        layer(None, None, None, None, None, hidden_states=x, qkv_proj_weights=qkv,
+              b_proj_weight=wb, low_rank_gate_weights=gates)
+        buffers = launch.call_args.args[0]
+        inputs = [t for t in buffers if t.shape == x.shape]
+        assert len(inputs) == 3 and all(t.is_contiguous() for t in inputs)
+        assert len({t.data_ptr() for t in inputs}) == 1
+        assert torch.equal(inputs[0], x)
