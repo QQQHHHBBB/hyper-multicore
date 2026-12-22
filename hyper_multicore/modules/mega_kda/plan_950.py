@@ -892,12 +892,11 @@ def build_kda950_fwd_plan(
             trig_event=EVENT_INVALID_ID,
         )
 
-    # F_B feeds A1. G is first consumed by Norm, so short G projections can
+    # F_B feeds A1. G is first consumed by Norm, so both G projections can
     # run during the state exchange, after the outgoing summary is ready.
-    defer_ga = is_cp and seq_len <= 128 * num_cubes
     # Two independent narrow outputs fit in one wave. F_B joins both sets
     # of lanes, so A1 also observes all scalar beta logits.
-    pair = (defer_ga and low_rank_hidden == b_proj_width and b_proj_width >= 4096
+    pair = (is_cp and low_rank_hidden == b_proj_width and b_proj_width >= 4096
             and b_proj_width % 256 == 0 and not fold_beta and num_heads <= 128
             and num_cubes % 2 == 0 and seq_len % 128 == 0 and seq_len <= 64 * num_cubes)
     lanes = num_cubes // 2 if pair else num_cubes
@@ -909,13 +908,13 @@ def build_kda950_fwd_plan(
     beta_ready = gates_ready
     if low_rank_hidden:
         x, fa, fb, ga, gb, fmid, gmid = range(gate_start, gate_start + 7)
-        mids_ready = beta_ready if pair else pb.alloc_event(num_cubes if defer_ga else 2 * num_cubes)
+        mids_ready = beta_ready if pair else pb.alloc_event(num_cubes if is_cp else 2 * num_cubes)
         pb.gate_gemm((x, fa, fmid), seq_len, 128, low_rank_hidden, "NT", done=mids_ready,
                      cube_begin=num_cubes - lanes, cube_count=lanes)
-        if not defer_ga:
+        if not is_cp:
             pb.gate_gemm((x, ga, gmid), seq_len, 128, low_rank_hidden, "NT", done=mids_ready)
         if v_prefix:
-            # Every Cube finishes V before Fa/Ga. Their join releases the V
+            # All Cubes finish V before F_A. Its completion releases the V
             # suffix alongside Fb, keeping the scalar beta projection clear.
             branch_ready.append(mids_ready)
         gates_ready = pb.alloc_event(num_cubes if is_cp else 2 * num_cubes)
@@ -1124,11 +1123,9 @@ def build_kda950_fwd_plan(
             )
             # While AIV exchanges states, Cube expands G. A3 completion joins all Cube queues.
             if low_rank_hidden:
-                g_ready = ev_pre_unpack
-                if defer_ga:
-                    g_ready = pb.alloc_event(num_cubes)
-                    pb.gate_gemm((x, ga, gmid), seq_len, 128, low_rank_hidden, "NT",
-                                 dep=ev_pre_unpack, done=g_ready)
+                g_ready = pb.alloc_event(num_cubes)
+                pb.gate_gemm((x, ga, gmid), seq_len, 128, low_rank_hidden, "NT",
+                             dep=ev_pre_unpack, done=g_ready)
                 pb.gate_gemm((gmid, gb, FWD_BUF_G_OUT), seq_len, num_heads * 128, 128, "NT", dep=g_ready)
 
             if routes and routes[-1].direct and routes[-1].position > 1:

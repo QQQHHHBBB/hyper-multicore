@@ -134,8 +134,9 @@ def test_gate_gemm_workers():
 
 @cpu_test
 @pytest.mark.parametrize("rows,fold,pair", [(1024, 0, True), (2048, 0, True), (2049, 0, False),
-                                             (2048, 1, False), (4096, 0, False)])
-def test_short_cp_projections(rows, fold, pair):
+                                             (2048, 1, False), (4096, 0, False),
+                                             (8192, 0, False), (32768, 0, False)])
+def test_cp_gate_projections(rows, fold, pair):
     """Beta and Fa can share one wave. The exchanged state does not depend on Ga."""
     args = dict(_shape(), seq_len=rows, total_chunks=(rows + 63) // 64, cp_size=2, cp_rank=0,
                 has_out_suffix=True, low_rank_hidden=4096, b_proj_width=4096, fold_beta=fold, output_save=True)
@@ -305,9 +306,9 @@ def test_v_prefix_releases_only_complete_convolution_rows(rows, hidden):
     assert tuple(_record(result, v0).extra_u64[:3]) == (0, split, 3)
     assert tuple(_record(result, v1).extra_u64[:3]) == (split, rows - split, 3)
     assert v0.dep == first.trigger and last.trigger == plan.EVENT_INVALID_ID
-    beta, fa, ga, fb = [s for s in stages[stages.index(last) + 1:] if s.task == plan.TaskType.TASK_MATMUL][:4]
-    assert beta.trigger != fa.trigger == ga.trigger == fb.dep
-    assert count(fb.dep) == 64
+    beta, fa, fb, ga, gb = [s for s in stages[stages.index(last) + 1:] if s.task == plan.TaskType.TASK_MATMUL]
+    assert beta.trigger != fa.trigger == fb.dep and count(fb.dep) == 32
+    assert gb.dep == ga.trigger and count(gb.dep) == 32
     assert count(v1.dep & ~plan.EVENT_PAIR_FLAG) == (halo.trigger, fb.dep)
     assert (q.count, k.count, v0.count, v1.count) == (16, 16, 16, 64)
     assert q.trigger == k.trigger == v0.trigger == v1.trigger and count(q.trigger) == 112
