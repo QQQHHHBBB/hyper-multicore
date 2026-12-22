@@ -68,9 +68,19 @@ y = layer(None, None, None, None, None,
           o_proj_weight=wo, cu_seqlens=meta)
 ```
 
+若要优先复现外部 B 投影的数值路径，先计算 BF16 logits，再传入 `beta`。不要在外部做 sigmoid。QKV、双低秩 F/G 和 O 仍可融合。
+
+```python
+beta = torch.mm(x, wb.T)  # x 为二维 [S, K]
+y = layer(None, None, None, None, beta,
+          hidden_states=x, qkv_proj_weights=(wq, wk, wv),
+          low_rank_gate_weights=(fa, fb, ga, gb),
+          o_proj_weight=wo, cu_seqlens=meta)
+```
+
 启用输出投影时，默认将至少 2048 行的输入分成两个连续窗口，首窗向上对齐到 512 行。较短的输入使用一个窗口。可用 `proj_block_rows` 指定窗口行数，例如传入 1024 恢复原有的分块。每个窗口在全部头完成归一化后启动输出投影。
 
-各投影复用同一个 BF16 GEMM。双低秩与 QKV、B 同时启用时，共享输入的梯度按 F、G、V、K、Q、B 的顺序在核内逐次累加，每次舍入到 BF16。这样保留了先在外部算 B 再调用 QKV 融合模块时的加法顺序。其他外部计算图可能使用不同的加法顺序。原生矩阵乘还可能沿 K 维拆分窄矩阵，无法保证逐比特一致。需要保留外部 B 投影的归约顺序时，继续传入 `beta`。更换版本时请同步更新设备算子与 Python 包。
+各投影复用同一个 BF16 GEMM。双低秩与 QKV、B 同时启用时，共享输入的梯度按 F、G、V、K、Q、B 的顺序在核内逐次累加，每次舍入到 BF16。这样保留了先在外部算 B 再调用 QKV 融合模块时的加法顺序。其他外部计算图可能使用不同的加法顺序。原生矩阵乘和核内 GEMM 对窄矩阵的归约顺序可能不同。即使投影输出一致，权重梯度也可能出现差异。应在目标形状和软件版本上分别核对输出、输入梯度和参数梯度。需要保留外部 B 投影的归约顺序时，继续传入 `beta`。更换版本时请同步更新设备算子与 Python 包。
 
 三个深度卷积权重各有 `H*D` 行、4 个抽头，可保留单例输入通道。
 归一化权重为 `[D]`。这些权重均使用 BF16。
@@ -99,6 +109,8 @@ y = core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=bounds, initial_state=states)
 d_initial_state = torch.autograd.grad(y, states, grad_outputs=torch.ones_like(y))
 ```
 
+显式提供 `initial_state` 时，模块先用 PyTorch Linear 计算传入权重对应的 QKV 与 B，保留完整三路卷积对 FP32 历史的处理和梯度。此时 QKV 与 B 的投影在核外执行。含空文档的边界请直接通过 `cu_seqlens` 传入，普通预处理快照要求边界严格递增。
+
 使用 `loss.backward()` 时可从三个叶张量的 `.grad` 取得相同形状的 FP32 梯度。占位行和空文档梯度均为零。需要零初态处的梯度时，请显式传入可求导的零张量。省略 `initial_state` 会沿用现有卷积路径。带初态时，前向按 FP32 累加，反向按参考卷积约定先将激活前的值舍入到 BF16，再以 FP32 计算 SiLU 导数。
 
 CP 模式下所有 rank 传入相同的全局初态。文档跨卡时，后续卡优先使用前卡真实 token 补齐窗口。若前卡只有 1 或 2 个该文档的 token，仍从显式初态补足余下位置。反向通过现有 Halo 将跨卡贡献返回，只有包含文档起点的 rank 保留该文档的初态梯度。需要在每个 rank 获取全部文档的梯度时，由调用方对这些梯度做一次 CP 组求和。`reduce_param_grads` 只控制参数梯度。
@@ -111,7 +123,7 @@ y = layer(q, k, v, None, beta, hidden_states=x,
           o_proj_weight=o_proj.weight)
 ```
 
-此时不可再传入已计算的门值或 `g_proj_weight`。这些投影权重的梯度均为本地贡献。CP 训练中，F 在 A1 之前完成，G 的扩展与前向状态交换并行。反向将已就绪的 G 梯度安排在状态交换时计算，F 梯度在 A6 后与短卷积反向并行。两路对输入的梯度在返回前相加。
+此时不可再传入已计算的门值或 `g_proj_weight`。这些投影权重的梯度均为本地贡献。CP 训练中，F 在 A1 之前完成。发送所需的状态摘要就绪后，G 的两级投影可与前向状态交换重叠。反向将已就绪的 G 梯度安排在状态交换期间，F 梯度在 A6 后计算。两路对输入的梯度在返回前相加。
 
 构造 `MegaKda` 时用 `reduce_param_grads` 指定三个卷积权重、归一化权重、`A_log` 和 `dt_bias` 的梯度归约方式。
 
