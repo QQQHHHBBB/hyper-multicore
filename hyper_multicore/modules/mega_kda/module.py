@@ -420,22 +420,33 @@ class _KdaRuntime(nn.Module):
             cache["unit_beta"] = ones
         return ones[:length].view(tokens, heads)
 
+    def _tiling_context(self):
+        if not self.use_cann_tiling:
+            return None
+        from hyper_multicore.tasks._cann_tiling import tiling_cache_context
+        context = tiling_cache_context()
+        if context is None:
+            raise RuntimeError("MegaKda CANN tiling requires an eager TBE compile context")
+        return context
+
+    def _beta_stream_k(self, weight, rows, cubes, context, *, backward=False):
+        if weight is None or context is None or self.beta_mode != "scalar":
+            return None
+        from hyper_multicore.tasks._cann_tiling import bf16_stream_k
+        heads, width = weight.shape
+        shape = (heads, width, rows, "TN") if backward else (rows, heads, width, "NT")
+        return bf16_stream_k(*shape, weight.device, cubes, context)
+
     def _get_plan_device_resources(
-        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
+        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context=None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        context = None
-        if self.use_cann_tiling:
-            from hyper_multicore.tasks._cann_tiling import tiling_cache_context
-            context = tiling_cache_context()
-            if context is None:
-                raise RuntimeError("MegaKda CANN tiling requires an eager TBE compile context")
         key = (plan.cache_token, device, context)
         cached = self._plan_device_cache.get(key)
         if cached is not None:
             self._plan_device_cache.move_to_end(key)
             return cached
         arena = self._arenas.get(device) if self.share_pool else None
-        if self.use_cann_tiling:
+        if context is not None:
             records = apply_cann_tiles(plan.subtask_bytes, device, plan.num_cube_cores)
             runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(replace(plan, subtask_bytes=records), device)
         elif arena is None:
@@ -824,7 +835,9 @@ class MegaKda(_KdaRuntime):
             o_proj_extra_bufs = [wo, y_out_t]
 
         fold_beta = int(self.beta_mode == "channel")
+        context = self._tiling_context()
         plan = build_kda950_fwd_plan(
+            beta_stream=self._beta_stream_k(b_proj_weight, seq_len, num_cubes, context),
             conv_history=min(sequence.prefix_history, 3) if history is not None else None,
             fold_beta=fold_beta,
             num_cubes=num_cubes,
@@ -860,7 +873,7 @@ class MegaKda(_KdaRuntime):
             last_seg_start=last_seg_start,
         )
 
-        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device)
+        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device, context)
         events_u8.zero_()
 
         keep_core_for_bwd = bool(need_grad and save_mode_int == FS_SAVE_MODE_SAVE)
@@ -1092,7 +1105,18 @@ class MegaKda(_KdaRuntime):
 
         fold_beta = int(self.beta_mode == "channel")
         projections = (*qkv_weights, b_proj_weight) if b_proj_weight is not None else qkv_weights
+        context = self._tiling_context()
+        # The embedded Stream-K copy path requires aligned K slices.
+        # Preserve the native reduction for dW on an unaligned token tail.
+        native_dw = (b_proj_weight is not None and weight_grads[-1] and context is not None
+                     and not fold_beta and seq_len % 16 != 0)
+        if native_dw:
+            weight_grads = (*weight_grads[:-1], False)
+        beta_stream = None
+        if b_proj_weight is not None and weight_grads[-1]:
+            beta_stream = self._beta_stream_k(b_proj_weight, seq_len, num_cubes, context, backward=True)
         plan = build_kda950_bwd_plan(
+            beta_stream=beta_stream,
             conv_history=min(sequence.prefix_history, 3) if history is not None else None,
             input_width=hidden_states2d.shape[1] if projections else 0,
             project_qkv=bool(qkv_weights),
@@ -1129,7 +1153,7 @@ class MegaKda(_KdaRuntime):
             last_seg_start=int(local_cu[-2]) if is_varlen else 0,
         )
 
-        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device)
+        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device, context)
         events_u8.zero_()
 
         core_slices, core_bytes = _slice_saved_core_specs(seq_len, num_heads, total_chunks)
@@ -1306,6 +1330,8 @@ class MegaKda(_KdaRuntime):
         else:
             mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
 
+        if native_dw:
+            projection_grads[3] = torch.mm(dbeta_out.T, hidden_states2d)
         if gates and need_dx:
             d_x_g = dx_f if projections else dx_f.add_(dx_g)
 

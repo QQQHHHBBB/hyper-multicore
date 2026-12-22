@@ -171,6 +171,10 @@ def compile_platform(device, cubes):
 
 def bf16_matmul_tile(m, n, k, layout, cubes):
     """Read a MatMulV3 basic output tile under an active compile_platform scope."""
+    return _full_k_tile(_bf16_tiling(m, n, k, layout), m, n, k, layout, cubes)
+
+
+def _bf16_tiling(m, n, k, layout):
     tbe = import_module("tbe.common.utils.op_tiling")
     ta, tb = layout[0] == "T", layout[1] == "T"
 
@@ -182,8 +186,7 @@ def bf16_matmul_tile(m, n, k, layout, cubes):
         ("transpose_x1", "bool", ta), ("transpose_x2", "bool", tb),
         ("offset_x", "int", 0), ("enable_hf32", "int", 1),
     )]
-    result = tbe.do_op_tiling("MatMulV3", {}, inputs, [tensor((m, n))], attrs=attrs)
-    return _full_k_tile(result, m, n, k, layout, cubes)
+    return tbe.do_op_tiling("MatMulV3", {}, inputs, [tensor((m, n))], attrs=attrs)
 
 
 def _full_k_tile(result, m, n, k, layout, cubes):
@@ -197,3 +200,39 @@ def _full_k_tile(result, m, n, k, layout, cubes):
     if fields[:4] != (cubes, m, n, k) or fields[10] != k:
         return None
     return fields[7:10]
+
+
+@lru_cache(maxsize=128)
+def bf16_stream_k(m, n, k, layout, device, cubes, context):
+    """Use the launch's eager context as part of the immutable cache key."""
+    if context is None:
+        raise RuntimeError("BF16 Stream-K requires an eager TBE compile context")
+    with compile_platform(device, cubes):
+        return _stream_k_tile(_bf16_tiling(m, n, k, layout), m, n, k, layout, cubes)
+
+
+def _stream_k_tile(result, m, n, k, layout, cubes):
+    # arch35 basic Stream-K with FP32 partials and a BF16 epilogue. Other
+    # templates and mixed data-parallel waves keep the existing full-K path.
+    data = result["tiling_data"]
+    workspace = cubes * 256 * 256 * 4
+    if (layout not in ("NT", "TN") or result["tiling_key"] != {"NT": 4162, "TN": 4114}[layout]
+            or len(data) != 92 or result["block_dim"] != cubes or result["schedule_mode"] != 1
+            or list(result["workspaces"]) != [workspace]):
+        return None
+    values = struct.unpack_from("<17I4BI", data)
+    bm, bn, bk, sk = values[7:11]
+    if (values[:6] != (cubes, m, n, k, bm, bn) or values[17:21] != (0, 2, 1, 1)
+            or not 0 < sk < k or min(bm, bn, bk, values[6]) <= 0 or max(bm, bn) > 256):
+        return None
+    blocks = ((m + bm - 1) // bm) * ((n + bn - 1) // bn) * ((k + sk - 1) // sk)
+    # Limit each BF16 L1 operand to 64 KiB. A larger NT panel can
+    # corrupt partials with the embedded arch35 copy path. Preserve the
+    # native K partition and L0 loop. Do not round a residual K slice.
+    if (blocks > cubes or k % sk or sk % bk or bm % 16 or bn % 16 or bk % 16
+            or values[6] % bk or values[21] > 3):
+        return None
+    kl1 = min(values[6], 32768 // max(bm, bn) // bk * bk)
+    if not kl1 or sk % kl1:
+        return None
+    return struct.pack("<8I", m, n, k, bm, bn, bk, sk, kl1), values[21], workspace

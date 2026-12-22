@@ -35,6 +35,8 @@ from .kda950_tiling import (
     KDA950_FLAG_NATURAL_GK,
     KDA950_A5_FLAG_SKIP_DH0_CLEAR,
     KDA950_A6_FLAG_EXTERNAL_STEP,
+    KDA950_BF16_STREAMK_NT,
+    KDA950_BF16_STREAMK_TN,
     KDA950_BF16_GEMM_TILE_M64_N128,
     KDA950_BF16_GEMM_TILE_DW128,
     KDA950_BF16_GEMM_TILE_M128_N128,
@@ -277,6 +279,9 @@ def _compile_schedule(
     return serialize_runtime_config(installed)
 
 
+_StreamK = tuple[bytes, int, int]  # compact tiling, L2 policy, workspace bytes
+
+
 class _PlanBuilder:
     """Collect the schedule separately from each layout's subtask records."""
 
@@ -323,6 +328,23 @@ class _PlanBuilder:
         self._stages.append(_Stage(
             TaskAiCoreType.TASK_AICORE_MIX, task_type, record_offset, cube_begin, cube_count, dep_event, trig_event,
         ))
+
+    def stream_k(self, buffers: tuple[int, int, int, int], tile: _StreamK, *, backward: bool,
+                 dep: int = EVENT_INVALID_ID, output_offset: int = 0, workspace_offset: int = 0) -> tuple[int, int]:
+        data, cache_mode, _ = tile
+        rec = pack_subtask_record(
+            kind=int(TaskType.TASK_MATMUL), flags=KDA950_BF16_STREAMK_TN if backward else KDA950_BF16_STREAMK_NT,
+            buf_indices=buffers, extra_u64=[workspace_offset, cache_mode, output_offset], tiling_bytes=data,
+        )
+        offset = self.add_record(rec)
+        done = self.alloc_event(self.num_cubes)
+        self.add_cube_stage(task_type=TaskType.TASK_MATMUL, record_offset=offset, cube_begin=0,
+                            cube_count=self.num_cubes, dep_event=dep, trig_event=done)
+        return offset, done
+
+    def stream_k_reduce(self, offset: int, ready: int, done: int = EVENT_INVALID_ID) -> None:
+        self.add_vec_stage(task_type=TaskType.TASK_MATMUL, record_offset=offset, vec_begin=0,
+                           vec_count=self.num_vecs, dep_event=ready, trig_event=done)
 
     def gate_gemm(
         self, buffers: tuple[int, int, int], m: int, n: int, k: int, layout: str, *,
@@ -706,6 +728,7 @@ def build_kda950_fwd_plan(
     chunk: ChunkOptions | None = None,
     fold_beta: int = 0,
     conv_history: int | None = None,
+    beta_stream: _StreamK | None = None,
 ) -> Kda950FwdPlan:
     """Compile (or fetch cached) static 950DT AIMix pure-BF16 forward schedule (CP=1 and CP=2..128)."""
     is_cp = int(cp_size) > 1
@@ -722,6 +745,8 @@ def build_kda950_fwd_plan(
     policy = _pool_policy(cp_size, num_heads, 2 * num_cubes, cp_mode, reduce_param_grads)
     if chunk is not None:
         store_final_state = chunk.final
+    if beta_stream and (not b_proj_width or fold_beta):
+        raise ValueError("Stream-K requires a scalar beta projection")
     if conv_history is not None and (qkv_width or b_proj_width):
         raise ValueError("Project QKV and beta before the initial_state convolution")
     if min(qkv_width, b_proj_width) < 0 or ((qkv_width or b_proj_width) and chunk is not None):
@@ -738,7 +763,7 @@ def build_kda950_fwd_plan(
     chunk_ends = _finalize_windows(blocks, seq_len, total_chunks, local_cu, split_a3)
     cache_key = (
         chunk,
-        conv_history,
+        conv_history, beta_stream,
         fold_beta,
         int(num_cubes),
         int(num_heads),
@@ -818,7 +843,7 @@ def build_kda950_fwd_plan(
     raw_beta_slot = next_buf + (2 if chunk and not is_cp else 0)
     history_slot = _conv_history_slot(raw_beta_slot + int(bool(fold_beta)), conv_history, is_varlen, has_in_prefix, chunk)
     n_proj_stages = int(bool(fold_beta)) + (4 if low_rank_hidden else 0) + (1 if fuse_g_proj else 0) + 2 * len(o_proj_blocks) + len(blocks)
-    n_proj_stages += 2 * bool(v_prefix)
+    n_proj_stages += 2 * bool(v_prefix) + int(bool(beta_stream))
     n_proj_stages += (6 + 3 * bool(tail_start)) * bool(qkv_width) + int(bool(b_proj_width))
     num_scan_rounds = max((r.rounds for r in routes), default=0)
     summary_batches = _summary_batches(num_heads, num_cubes) if is_cp else ()
@@ -898,12 +923,16 @@ def build_kda950_fwd_plan(
     # run during the state exchange, after the outgoing summary is ready.
     # Two independent narrow outputs fit in one wave. F_B joins both sets
     # of lanes, so A1 also observes all scalar beta logits.
-    pair = (is_cp and low_rank_hidden == b_proj_width and b_proj_width >= 4096
+    pair = (not beta_stream and is_cp and low_rank_hidden == b_proj_width and b_proj_width >= 4096
             and b_proj_width % 256 == 0 and not fold_beta and num_heads <= 128
             and num_cubes % 2 == 0 and seq_len % 128 == 0 and seq_len <= 64 * num_cubes)
     lanes = num_cubes // 2 if pair else num_cubes
     gates_ready = EVENT_INVALID_ID
-    if b_proj_width:
+    if beta_stream:
+        beta_stage = pb.stream_k((b_start, b_start + 1, FWD_BUF_BETA, FWD_BUF_WORKSPACE),
+                                 beta_stream, backward=False)
+        gates_ready = beta_stage[1]
+    elif b_proj_width:
         gates_ready = pb.alloc_event(num_cubes)
         pb.gate_gemm((b_start, b_start + 1, raw_beta_slot if fold_beta else FWD_BUF_BETA),
                      seq_len, num_heads * (128 if fold_beta else 1), b_proj_width, "NT", done=gates_ready, cube_count=lanes)
@@ -999,7 +1028,8 @@ def build_kda950_fwd_plan(
             workers = [vec_count] * len(conv_deps)
             if is_cp and branch_ready and qkv_width >= 4096 and seq_len >= 256 * num_cubes:
                 workers[:-1] = [max(1, vec_count // 4)] * (len(workers) - 1)
-            ev_conv = pb.alloc_event(sum(workers))
+            # A1 may reuse the workspace only after all beta partials are reduced.
+            ev_conv = pb.alloc_event(sum(workers) + (num_vecs if beta_stream else 0))
             previous = 0
             for i, (conv_dep, active) in enumerate(zip(conv_deps, workers, strict=True)):
                 branch = min(i + 1, 3) if branch_ready else 0
@@ -1029,6 +1059,8 @@ def build_kda950_fwd_plan(
                     trig_event=ev_conv,
                 )
                 previous = active
+            if beta_stream:
+                pb.stream_k_reduce(*beta_stage, done=ev_conv)
 
         if fold_beta:
             if b_proj_width:
@@ -1249,7 +1281,7 @@ def build_kda950_fwd_plan(
         runtime_bytes=runtime_bytes,
         subtask_bytes=subtask_bytes,
         event_capacity=pb.event_capacity,
-        workspace_bytes=max(512, ws_cursor),
+        workspace_bytes=max(512, ws_cursor, beta_stream[2] if beta_stream else 0),
         num_cube_cores=num_cubes,
         cp_policy=policy,
         effective_head_groups=eff_groups,
@@ -1367,6 +1399,7 @@ def clear_bwd_plan_cache() -> None:
 def _input_gradients(
     pb: _PlanBuilder, sources: list[tuple[int, int]], first: int, x: int, acc: int, scratch: int,
     ready: int, rows: int, width: int, low_rank: bool, need_dx: bool, weight_grads: tuple[bool, ...],
+    beta_stream: _StreamK | None, workspace_offset: int,
 ) -> None:
     """Accumulate in eager reverse order. Overlap each AIV add with its independent dW."""
     elements = rows * width
@@ -1392,6 +1425,12 @@ def _input_gradients(
         # One packed destination keeps CP + dual gates + channel beta within 88 slots.
         grad, channels = sources[i]
         dw_offset = sum(n for _, n in sources[:i]) * width * 2
+        if beta_stream and grad == BWD_BUF_DBETA_OUT:
+            stage = pb.stream_k((grad, x, dw, BWD_BUF_WORKSPACE), beta_stream, backward=True,
+                                dep=EVENT_INVALID_ID if need_dx else ready, output_offset=dw_offset,
+                                workspace_offset=workspace_offset)
+            pb.stream_k_reduce(*stage)
+            return
         pb.gate_gemm((grad, x, dw), channels, width, rows, "TN",
                      dep=EVENT_INVALID_ID if need_dx else ready, output_offset=dw_offset)
 
@@ -1469,9 +1508,12 @@ def build_kda950_bwd_plan(
     chunk: ChunkOptions | None = None,
     fold_beta: int = 0,
     conv_history: int | None = None,
+    beta_stream: _StreamK | None = None,
 ) -> Kda950BwdPlan:
     """Build or fetch a cached 950DT pure-BF16 backward AIMix schedule (CP=1 and CP=2..128)."""
     projections = 3 * int(project_qkv) + int(project_beta)
+    if beta_stream and (not project_beta or fold_beta or not weight_grads or not weight_grads[-1]):
+        raise ValueError("Stream-K requires a scalar beta weight gradient")
     if conv_history is not None and projections:
         raise ValueError("Project QKV and beta before the initial_state convolution")
     if projections and (input_width <= 0 or chunk is not None or len(weight_grads) != projections):
@@ -1503,7 +1545,7 @@ def build_kda950_bwd_plan(
     )
     cache_key = (
         chunk,
-        conv_history,
+        conv_history, beta_stream,
         fold_beta,
         int(num_cubes),
         int(num_heads),
@@ -1582,6 +1624,7 @@ def build_kda950_bwd_plan(
     cover_conv_grad = early_conv and is_varlen and not fold_beta
     dwo_groups = 3 if cover_conv_grad else (2 if split_dwo else 1)
     est_tasks += (dwo_groups - 1) * num_cubes
+    est_tasks += num_vecs if beta_stream else 0
     est_tasks += projections * (2 * num_cubes + num_vecs) + num_vecs
     est_events = (32 + n_cp_stages * 2) * ATOMIC_ADD_VALUE_LEN
     pb = _PlanBuilder(num_cubes=num_cubes, max_tasks=est_tasks, max_events=max(2048, est_events))
@@ -2022,7 +2065,7 @@ def build_kda950_bwd_plan(
             runtime_bytes=runtime_bytes,
             subtask_bytes=subtask_bytes,
             event_capacity=pb.event_capacity,
-            workspace_bytes=align_up(ws_bytes, 512),
+            workspace_bytes=align_up(ws_bytes, 512) + (beta_stream[2] if beta_stream else 0),
             num_cube_cores=num_cubes,
             cp_policy=policy,
             is_recompute=bool(is_recompute),
@@ -2478,6 +2521,6 @@ def build_kda950_bwd_plan(
         if project_beta:
             sources.append((BWD_BUF_DBETA_OUT, proj_dim if fold_beta else num_heads))
         _input_gradients(pb, sources, first, x, acc, scratch, ready, seq_len, input_width,
-                         low_rank_hidden > 0, need_dx, weight_grads)
+                         low_rank_hidden > 0, need_dx, weight_grads, beta_stream, align_up(ws_bytes, 512))
 
     return finish()

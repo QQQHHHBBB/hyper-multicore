@@ -696,6 +696,68 @@ def test_projection_with_document_history():
 
 
 @cpu_test
+def test_stream_k_template_contract():
+    """Only accept complete one-wave Stream-K plans with the supported ABI."""
+    import struct
+    from hyper_multicore.tasks._cann_tiling import _stream_k_tile
+
+    args = (1024, 32, 4096, "NT", 32)
+    data = bytearray(92)
+    struct.pack_into("<11I", data, 0, 32, 1024, 32, 4096, 256, 32, 256, 256, 32, 64, 512)
+    struct.pack_into("<4BI", data, 68, 0, 2, 1, 1, 2)
+    record = dict(tiling_key=4162, block_dim=32, schedule_mode=1, tiling_data=data, workspaces=[8388608])
+    assert _stream_k_tile(record, *args) == (struct.pack("<8I", 1024, 32, 4096, 256, 32, 64, 512, 128),
+                                           2, 8388608)
+    for change in (dict(tiling_key=66), dict(tiling_data=data[:-4]), dict(block_dim=16),
+                   dict(schedule_mode=0), dict(workspaces=[0])):
+        assert _stream_k_tile(dict(record, **change), *args) is None
+    for offset, invalid in [(40, 4096), (40, 256), (40, 0), (40, 2049), (28, 0), (12, 2048), (68, 1)]:
+        malformed = data.copy()
+        struct.pack_into("<I", malformed, offset, invalid)
+        assert _stream_k_tile(dict(record, tiling_data=malformed), *args) is None
+
+
+@cpu_test
+@pytest.mark.parametrize("backward", [False, True])
+def test_beta_stream_k_events(backward):
+    """Each vector task sees all partials and A1 waits for both the epilogue and convolution."""
+    import struct
+
+    shape = (32, 4096, 4096, 32, 256, 64, 2048, 128) if backward else (4096, 32, 4096, 256, 32, 64, 2048, 256)
+    tile = (struct.pack("<8I", *shape), 0, 8388608)
+    args = dict(_shape(), seq_len=4096, total_chunks=64, cp_size=2, cp_rank=0, has_out_suffix=True,
+                low_rank_hidden=4096)
+    if backward:
+        args.update(input_width=4096, project_qkv=True, project_beta=True, weight_grads=(True,) * 4,
+                    is_recompute=True, o_proj_n_out=4096)
+        build = plan.build_kda950_bwd_plan
+        key = "_BWD_PLAN_CACHE"
+    else:
+        args.update(qkv_width=4096, b_proj_width=4096, output_save=True)
+        build = plan.build_kda950_fwd_plan
+        key = "_FWD_PLAN_CACHE"
+    with patch.object(plan, key, OrderedDict()):
+        standard = build(**args)
+        result, stages, count = _schedule(build, **args, beta_stream=tile)
+    assert result.workspace_bytes >= tile[2]
+    cube, vec = [s for s in stages if s.task == plan.TaskType.TASK_MATMUL
+                 and _record(result, s).flags in (tiling.KDA950_BF16_STREAMK_TN, tiling.KDA950_BF16_STREAMK_NT)]
+    assert cube.offset == vec.offset and cube.trigger == vec.dep
+    assert count(vec.dep) == cube.count == 32 and vec.count == 64
+    rec = _record(result, cube)
+    if backward:
+        assert result.workspace_bytes == standard.workspace_bytes + tile[2]
+        assert rec.buf_idx[3] == plan.BWD_BUF_WORKSPACE
+        assert tuple(rec.extra_u64[:3]) == (standard.workspace_bytes, 0, 3 * 4096**2 * 2)
+    else:
+        assert rec.buf_idx[3] == plan.FWD_BUF_WORKSPACE
+        convs = [s for s in stages if s.task == plan.TaskType.TASK_KDA_CONV]
+        a1, = [s for s in stages if s.task == plan.TaskType.TASK_KDA_FS_FWD_PREPARE]
+        assert vec.trigger in count(a1.dep & ~plan.EVENT_PAIR_FLAG)
+        assert count(vec.trigger) == sum(s.count for s in convs) + vec.count
+
+
+@cpu_test
 def test_shared_strided_projection_input():
     """All projection records bind one contiguous copy of a strided input."""
     x = torch.ones(64, 768, dtype=torch.bfloat16)[:, ::2]
@@ -713,3 +775,26 @@ def test_shared_strided_projection_input():
         assert len(inputs) == 3 and all(t.is_contiguous() for t in inputs)
         assert len({t.data_ptr() for t in inputs}) == 1
         assert torch.equal(inputs[0], x)
+
+
+@cpu_test
+def test_unaligned_beta_dw_only_uses_native_reduction():
+    """A non-aligned reduction keeps beta forward and dX tasks in the KDA plan."""
+    import hyper_multicore.tasks._cann_tiling as cann
+
+    x = torch.ones(65, 384, dtype=torch.bfloat16, requires_grad=True)
+    q = torch.ones(65, 256, dtype=x.dtype)
+    wb = torch.ones(2, 384, dtype=x.dtype, requires_grad=True)
+    with patch.object(kda, "_detect_num_cube_cores", return_value=32), \
+         patch.object(torch.accelerator, "current_stream", return_value=SimpleNamespace(stream_id=0)), \
+         patch.object(cann, "tiling_cache_context", return_value=("test",)) as lookup, \
+         patch.object(cann, "bf16_stream_k", return_value=None) as stream, \
+         patch.object(kda, "apply_cann_tiles", side_effect=lambda records, *_: records), \
+         patch.object(kda, "mega_kda_950_op") as launch, patch.object(torch, "mm", wraps=torch.mm) as mm:
+        layer = kda.MegaKda(num_heads=2, device="cpu", use_cann_tiling=True)
+        y = layer(q, q, q, q, None, q, hidden_states=x, b_proj_weight=wb)
+        y.sum().backward()
+        assert lookup.call_count == 2 and launch.call_count == 2
+        assert stream.call_count == 1 and stream.call_args.args[:4] == (65, 2, 384, "NT")
+        assert mm.call_count == 1 and mm.call_args.args[0].shape == (2, 65)
+        assert x.grad.shape == x.shape and wb.grad.shape == wb.shape
