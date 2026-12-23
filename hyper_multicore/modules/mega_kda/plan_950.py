@@ -439,28 +439,44 @@ class _BackwardWorkspace(NamedTuple):
     stream_bytes: int
 
 
+# Bound the number of immutable bindings across all shapes and both directions.
+# A binding shares the schedule's runtime image. No device pointers live here.
+BINDING_LIMIT = 64
+
+
+@dataclass(frozen=True, eq=False)
+class _PlanTemplate:
+    """Identity separates schedules even after eviction and reconstruction."""
+
+    layout: _Layout
+    plan: Kda950FwdPlan | Kda950BwdPlan
+    stages: tuple[_Stage, ...]
+    workspace: _BackwardWorkspace | None = None
+
+    @lru_cache(maxsize=BINDING_LIMIT)
+    def bind(self, layout: _Layout):
+        records, ws_bytes = bind_sequence_tilings(self.plan, self.stages, self.layout, layout, self.workspace)
+        return replace(self.plan, subtask_bytes=records, workspace_bytes=ws_bytes)
+
+
 def _lookup_plan(cache, key, layout):
-    """One last binding per structural plan. Never mutate an outstanding forward."""
-    entry = cache.get(key)
-    if entry is None:
+    template = cache.get(key)
+    if template is None:
         return None
     cache.move_to_end(key)
-    previous, plan, stages, workspace = entry
-    if previous != layout:
-        records, ws_bytes = bind_sequence_tilings(plan, stages, previous, layout, workspace)
-        # replace also regenerates cache_token for device-side task binding.
-        plan = replace(plan, subtask_bytes=records, workspace_bytes=ws_bytes)
-        cache[key] = (layout, plan, stages, workspace)
-    return plan
+    if template.layout == layout:
+        return template.plan
+    return template.bind(layout)
 
 
-_FWD_PLAN_CACHE: OrderedDict[tuple, tuple[_Layout, Kda950FwdPlan, tuple[_Stage, ...], _BackwardWorkspace | None]] = OrderedDict()
+_FWD_PLAN_CACHE: OrderedDict[tuple, _PlanTemplate] = OrderedDict()
 _FWD_PLAN_CACHE_LIMIT = 128
 
 
 def clear_fwd_plan_cache() -> None:
     """Clear cached 950DT forward schedule plans."""
     _FWD_PLAN_CACHE.clear()
+    _PlanTemplate.bind.cache_clear()
     _finalize_windows.cache_clear()
     _state_routes.cache_clear()
     _pool_policy.cache_clear()
@@ -1333,7 +1349,7 @@ def build_kda950_fwd_plan(
         cp_halo_gen_index=cp_halo_gen_index,
         tile_requests=projection_tiles(subtask_bytes),
     )
-    _FWD_PLAN_CACHE[cache_key] = (layout, plan, pb.layout_stages(), None)
+    _FWD_PLAN_CACHE[cache_key] = _PlanTemplate(layout, plan, pb.layout_stages())
     while len(_FWD_PLAN_CACHE) > _FWD_PLAN_CACHE_LIMIT:
         _FWD_PLAN_CACHE.popitem(last=False)
     return plan
@@ -1425,13 +1441,14 @@ class Kda950BwdPlan:
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
 
-_BWD_PLAN_CACHE: OrderedDict[tuple, tuple[_Layout, Kda950BwdPlan, tuple[_Stage, ...], _BackwardWorkspace | None]] = OrderedDict()
+_BWD_PLAN_CACHE: OrderedDict[tuple, _PlanTemplate] = OrderedDict()
 _BWD_PLAN_CACHE_LIMIT = 128
 
 
 def clear_bwd_plan_cache() -> None:
     """Clear cached 950DT backward schedule plans."""
     _BWD_PLAN_CACHE.clear()
+    _PlanTemplate.bind.cache_clear()
     _state_routes.cache_clear()
     _pool_policy.cache_clear()
     _compile_schedule.cache_clear()
@@ -2121,7 +2138,7 @@ def build_kda950_bwd_plan(
             cp_halo_gen_index=cp_halo_gen_index,
             tile_requests=projection_tiles(subtask_bytes),
         )
-        _BWD_PLAN_CACHE[cache_key] = (
+        _BWD_PLAN_CACHE[cache_key] = _PlanTemplate(
             layout, plan, pb.layout_stages(), _BackwardWorkspace(num_heads, pre_a6_bytes, beta_stream[2] if beta_stream else 0),
         )
         while len(_BWD_PLAN_CACHE) > _BWD_PLAN_CACHE_LIMIT:

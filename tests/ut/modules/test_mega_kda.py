@@ -911,13 +911,14 @@ def test_queue_reuse_with_changing_cp_boundaries(share):
             assert all(res[i] is initial[i] for i in (0, 2, 3))
             assert (res[1] is initial[1]) == share and desc is meta
             if share:
-                template = arena.records[fwd.runtime_bytes][1]
+                template = arena.records[fwd.cache_token, None]
                 assert res[1].data_ptr() != template.data_ptr()
                 assert template.numpy().tobytes() == fwd.subtask_bytes
         if res[4] is not None:
             res[1].index_fill_(0, res[4], cut)
     assert len(layer._plan_device_cache) == 1
-    assert len(arena.queues) == len(arena.records) == int(share)
+    assert len(arena.queues) == int(share)
+    assert len(arena.records) == 30 * int(share)
     assert layer._get_launch_meta(fwd, [torch.empty(65)], device) is not meta
 
 
@@ -1085,3 +1086,28 @@ def test_cp_state_storage_follows_document_edges(mode):
             assert bwd[-2].nbytes == (2 * 2 * 128 * 128 * 2 if end > 128 else 512)
             assert bwd[-1].nbytes == (fwd[-1].nbytes if mode == "recompute" else 512)
             assert fwd[-4].nbytes == 2 * 3 * 3 * 128 * 2
+
+
+@cpu_test
+def test_rotating_layouts_reuse_readonly_bindings_and_evict_safely():
+    device = torch.device("cpu")
+    layer = kda.MegaKda(num_heads=32, device=device)
+    arena = layer._arenas[device] = kda._ScratchArena(0)
+    args = dict(_shape(), cp_size=8, cp_rank=2, has_in_prefix=True, has_out_suffix=True,
+                is_varlen=True, seq_num=2, total_chunks=129, output_save=True)
+    with patch.object(plan, "_FWD_PLAN_CACHE", OrderedDict()), \
+         patch.object(kda, "_upload_records", wraps=kda._upload_records) as upload:
+        for i, cut in enumerate([10, 11, 12, 11, 10, 11, *range(13, 110), 11]):
+            counts = ((cut + 63) // 64, (8192 - cut + 63) // 64)
+            opts = dict(args, last_seg_start=cut, seq_chunk_counts=counts, total_chunks=sum(counts))
+            result = plan.build_kda950_fwd_plan(**opts)
+            data = layer._get_plan_device_resources(result, device)
+            if i == 1:
+                saved = result
+            elif i in (3, 5):
+                assert result is saved and upload.call_count == 3
+            assert data[1].numpy().tobytes() == result.subtask_bytes
+            data[1].index_fill_(0, data[4], i + 9)
+        assert result == saved and result.cache_token is not saved.cache_token
+        assert len(arena.records) == plan.BINDING_LIMIT
+        assert len(layer._plan_device_cache) == len(arena.queues) == 1

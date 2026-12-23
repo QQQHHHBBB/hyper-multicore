@@ -28,6 +28,7 @@ from .kda950_tiling import (
     pack_launch_descriptor,
 )
 from .plan_950 import (
+    BINDING_LIMIT,
     Bf16ProjBlockSpec,
     Kda950BwdPlan,
     Kda950FwdPlan,
@@ -205,7 +206,7 @@ class _ScratchArena:
         ] = OrderedDict()
         self._chunk_indices: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
         self.queues: OrderedDict[bytes, torch.Tensor] = OrderedDict()
-        self.records: OrderedDict[bytes, tuple[tuple, torch.Tensor]] = OrderedDict()
+        self.records: OrderedDict[tuple, torch.Tensor] = OrderedDict()
         self.indices: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
         self.launch_meta: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
 
@@ -270,24 +271,24 @@ class _ScratchArena:
         return self.queues[key]
 
     def get_records(self, plan, device, context, binding):
-        # Only the latest immutable records per queue are useful across layers.
-        key = plan.runtime_bytes
-        entry = self.records.get(key)
-        if entry is None or entry[0] != binding:
-            entry = (binding, _upload_records(plan, device, context))
-            self.records[key] = entry
-            if len(self.records) > _QUEUE_LIMIT:
+        # Keep the small, immutable record tables separate from large runtime
+        # images. The binding includes the plan token and eager tiling context.
+        records = self.records.get(binding)
+        if records is None:
+            records = _upload_records(plan, device, context)
+            self.records[binding] = records
+            if len(self.records) > BINDING_LIMIT:
                 self.records.popitem(last=False)
-        self.records.move_to_end(key)
+        self.records.move_to_end(binding)
         slots = plan.cp_gen_record_indices
         if not slots:
-            return entry[1], None
+            return records, None
         if slots not in self.indices:
             self.indices[slots] = _generation_indices(slots, device)
             if len(self.indices) > _QUEUE_LIMIT:
                 self.indices.popitem(last=False)
         self.indices.move_to_end(slots)
-        return entry[1], self.indices[slots]
+        return records, self.indices[slots]
 
 
 _SHARED_ARENAS: WeakValueDictionary[tuple[torch.device, int], _ScratchArena] = WeakValueDictionary()
