@@ -798,3 +798,38 @@ def test_unaligned_beta_dw_only_uses_native_reduction():
         assert stream.call_count == 1 and stream.call_args.args[:4] == (65, 2, 384, "NT")
         assert mm.call_count == 1 and mm.call_args.args[0].shape == (2, 65)
         assert x.grad.shape == x.shape and wb.grad.shape == wb.shape
+
+
+@cpu_test
+def test_batch_tiling_snapshot():
+    """Warm launches share one context, misses must not publish plans under an old key."""
+    import hyper_multicore.tasks._cann_tiling as cann
+
+    q = torch.ones(64, 256, dtype=torch.bfloat16, requires_grad=True)
+    args = (q, q, q, q, q[:, :2].contiguous(), q)
+    with patch.object(kda, "_detect_num_cube_cores", return_value=32), \
+         patch.object(torch.accelerator, "current_stream", return_value=SimpleNamespace(stream_id=0)), \
+         patch.object(cann, "tiling_cache_context", return_value=("a",)) as lookup, \
+         patch.object(kda, "apply_cann_tiles", side_effect=lambda records, *_: records) as tile, \
+         patch.object(kda, "mega_kda_950_op"):
+        layer = kda.MegaKda(num_heads=2, device="cpu", use_cann_tiling=True)
+        meta = layer.prepare_sequence_metadata(None, 64, capture_tiling=True)
+        layer(*args, cu_seqlens=meta).sum().backward()
+        lookup.reset_mock()
+        layer(*args, cu_seqlens=meta).sum().backward()
+        lookup.assert_not_called()
+        assert tile.call_count == 2
+        lookup.return_value = ("b",)
+        other = kda.MegaKda(num_heads=2, device="cpu", use_cann_tiling=True)
+        with pytest.raises(RuntimeError, match="tiling context changed"):
+            other(*args, cu_seqlens=meta)
+        assert not other._plan_device_cache
+        with patch.object(cann, "_bf16_tiling") as compile_tile, pytest.raises(RuntimeError, match="context changed"):
+            cann.bf16_stream_k(64, 2, 256, "NT", q.device, 32, meta.tiling_context)
+        compile_tile.assert_not_called()
+        current = layer.prepare_sequence_metadata(None, 64, capture_tiling=True)
+        layer(*args, cu_seqlens=current).sum().backward()
+        assert tile.call_count == 4
+        lookup.reset_mock()
+        layer(*args, cu_seqlens=layer.prepare_sequence_metadata(None, 64)).sum().backward()
+        assert lookup.call_count == 2

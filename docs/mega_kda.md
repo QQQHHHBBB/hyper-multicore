@@ -57,6 +57,15 @@ loss.backward()
 
 同一批次有多层共享边界时，可以在投影前调用 `meta = core.prepare_sequence_metadata(cu_seqlens, seq_len=S)`，其中 S 是本卡 token 数。各层通过 `cu_seqlens=meta` 复用这份不可变快照。优先传 CPU 边界或 Python 序列，传入 NPU Tensor 会在准备时回读一次。直接把 NPU Tensor 传给各层仍会逐次回读。文档边界变化时重新准备，不能跨 CP rank、组大小或分片长度复用。
 
+当多层都启用 `use_cann_tiling=True`，且整个批次的正反向使用相同的 eager TBE 配置时，可以把配置查询移到批次准备阶段。
+
+```python
+meta = core.prepare_sequence_metadata(cu_seqlens, seq_len=S, capture_tiling=True)
+# 同一 CP 分片的各层使用 cu_seqlens=meta
+```
+
+`capture_tiling` 默认关闭，启用后缓存命中时直接用快照选择计划。请在启用 CANN tiling 的层上准备快照。若 OPP 路径、确定性设置或编译环境会改变，请保持默认设置，或在改变配置后重新准备快照。已有快照不会在命中时检查环境变化。需要新编译的计划会在写入缓存前核对配置，发现不一致时会报错。该选项不缓存输入、权重、通信代次或设备地址。
+
 可选的输入投影调用为 `layer(None, None, None, g, beta, g_out, hidden_states=x, qkv_proj_weights=(wq, wk, wv))`。三份无偏置 BF16 权重均为 `[H*128, K]`。前向按 token 块做全 K 投影，用原 ShortConv 处理已就绪的行。CP 先投影最后一块以提供卷积历史。在 CP 下，Halo 只等待尾块的 Q、K、V 三个投影完成。宽度为 4 的卷积只传递最后 3 行历史，文档起点之前的历史补零。反向在卷积梯度和边界回传就绪后，在核内执行三路投影的 dX、dW。投影权重梯度由调用方跨 CP 汇总。
 
 传入 `b_proj_weight` 时，令 `beta=None`，模块在核内计算无偏置 BF16 投影 `hidden_states @ b_proj_weight.T`，再沿用原有的 sigmoid 及梯度链路。标量模式的权重为 `[H, K]`，逐通道模式为 `[H*128, K]`。可独立使用，也可同时融合所有输入和输出投影。

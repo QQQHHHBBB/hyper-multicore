@@ -270,6 +270,7 @@ class _SequenceMetadata:
     spans: tuple[tuple[int, int], ...] | None
     prefix_history: int
     global_cu: tuple[int, ...] | None
+    tiling_context: tuple[Any, ...] | None = None
 
 
 class _MegaKda950AutogradFn(torch.autograd.Function):
@@ -420,9 +421,11 @@ class _KdaRuntime(nn.Module):
             cache["unit_beta"] = ones
         return ones[:length].view(tokens, heads)
 
-    def _tiling_context(self):
+    def _tiling_context(self, sequence: _SequenceMetadata | None = None):
         if not self.use_cann_tiling:
             return None
+        if sequence is not None and sequence.tiling_context is not None:
+            return sequence.tiling_context
         from hyper_multicore.tasks._cann_tiling import tiling_cache_context
         context = tiling_cache_context()
         if context is None:
@@ -438,7 +441,8 @@ class _KdaRuntime(nn.Module):
         return bf16_stream_k(*shape, weight.device, cubes, context)
 
     def _get_plan_device_resources(
-        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context=None
+        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context=None,
+        *, captured: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         key = (plan.cache_token, device, context)
         cached = self._plan_device_cache.get(key)
@@ -447,6 +451,9 @@ class _KdaRuntime(nn.Module):
             return cached
         arena = self._arenas.get(device) if self.share_pool else None
         if context is not None:
+            # Never publish a newly compiled plan under a stale batch snapshot.
+            if captured and context != self._tiling_context():
+                raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
             records = apply_cann_tiles(plan.subtask_bytes, device, plan.num_cube_cores)
             runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(replace(plan, subtask_bytes=records), device)
         elif arena is None:
@@ -663,9 +670,13 @@ class MegaKda(_KdaRuntime):
         return history.contiguous(), cu
 
     def prepare_sequence_metadata(
-        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int,
+        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int, *, capture_tiling: bool = False,
     ) -> _SequenceMetadata:
-        """Snapshot global boundaries once per batch, before projections. seq_len is rank-local."""
+        """Snapshot rank geometry and optionally the eager CANN configuration for this batch.
+
+        With capture_tiling, keep the compile configuration fixed through backward.
+        Prepare a fresh snapshot before using a different configuration.
+        """
         cu = self._normalize_cu_seqlens(cu_seqlens, seq_len)
         local, incoming, outgoing, zero = slice_cp_snapshot(
             cu, seq_local=seq_len, cp_size=self.cp_size, cp_rank=self.cp_rank,
@@ -675,7 +686,9 @@ class MegaKda(_KdaRuntime):
             boundary = self.cp_rank * seq_len
             history = boundary - cu[bisect_left(cu, boundary) - 1]
         spans = state_document_spans(cu, seq_len, self.cp_rank) if self.cp_size > 1 else None
-        return _SequenceMetadata(seq_len, self.cp_size, self.cp_rank, local, incoming, outgoing, zero, spans, history, cu)
+        context = self._tiling_context() if capture_tiling else None
+        return _SequenceMetadata(seq_len, self.cp_size, self.cp_rank, local, incoming, outgoing, zero,
+                                 spans, history, cu, context)
 
     def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params, gates, qkv_weights, b_weight) -> None:
         """Check typed slots before the bridge erases shapes and dtypes."""
@@ -835,7 +848,7 @@ class MegaKda(_KdaRuntime):
             o_proj_extra_bufs = [wo, y_out_t]
 
         fold_beta = int(self.beta_mode == "channel")
-        context = self._tiling_context()
+        context = self._tiling_context(sequence)
         plan = build_kda950_fwd_plan(
             beta_stream=self._beta_stream_k(b_proj_weight, seq_len, num_cubes, context),
             conv_history=min(sequence.prefix_history, 3) if history is not None else None,
@@ -873,7 +886,9 @@ class MegaKda(_KdaRuntime):
             last_seg_start=last_seg_start,
         )
 
-        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device, context)
+        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(
+            plan, device, context, captured=sequence.tiling_context is not None,
+        )
         events_u8.zero_()
 
         keep_core_for_bwd = bool(need_grad and save_mode_int == FS_SAVE_MODE_SAVE)
@@ -1105,7 +1120,7 @@ class MegaKda(_KdaRuntime):
 
         fold_beta = int(self.beta_mode == "channel")
         projections = (*qkv_weights, b_proj_weight) if b_proj_weight is not None else qkv_weights
-        context = self._tiling_context()
+        context = self._tiling_context(sequence)
         # The embedded Stream-K copy path requires aligned K slices.
         # Preserve the native reduction for dW on an unaligned token tail.
         native_dw = (b_proj_weight is not None and weight_grads[-1] and context is not None
@@ -1153,7 +1168,9 @@ class MegaKda(_KdaRuntime):
             last_seg_start=int(local_cu[-2]) if is_varlen else 0,
         )
 
-        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device, context)
+        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(
+            plan, device, context, captured=sequence.tiling_context is not None,
+        )
         events_u8.zero_()
 
         core_slices, core_bytes = _slice_saved_core_specs(seq_len, num_heads, total_chunks)

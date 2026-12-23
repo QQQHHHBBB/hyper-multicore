@@ -207,6 +207,8 @@ def bf16_stream_k(m, n, k, layout, device, cubes, context):
     """Use the launch's eager context as part of the immutable cache key."""
     if context is None:
         raise RuntimeError("BF16 Stream-K requires an eager TBE compile context")
+    if context != tiling_cache_context():
+        raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
     with compile_platform(device, cubes):
         return _stream_k_tile(_bf16_tiling(m, n, k, layout), m, n, k, layout, cubes)
 
