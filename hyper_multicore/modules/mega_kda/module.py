@@ -946,7 +946,7 @@ class MegaKda(_KdaRuntime):
         events_u8.zero_()
 
         keep_core_for_bwd = bool(need_grad and save_mode_int == FS_SAVE_MODE_SAVE)
-        keep_cp_h0_for_bwd = bool(is_cp and need_grad and save_mode_int != FS_SAVE_MODE_SAVE)
+        keep_cp_h0_for_bwd = bool(is_cp and has_in_prefix and need_grad and save_mode_int != FS_SAVE_MODE_SAVE)
         core_slices, core_bytes = _slice_saved_core_specs(seq_len, num_heads, total_chunks)
         scratch_slices, scratch_bytes = _slice_fwd_scratch_specs(seq_len, num_heads, plan.workspace_bytes)
 
@@ -973,11 +973,11 @@ class MegaKda(_KdaRuntime):
             if not need_grad:
                 cp_conv_off = eph_total
                 eph_total += align_up(cp_conv_sz, 512)
-            if not keep_cp_h0_for_bwd:
+            if has_in_prefix and not keep_cp_h0_for_bwd:
                 cp_h0_off = eph_total
                 eph_total += align_up(cp_h0_sz, 512)
         eph = arena.reserve(eph_total, device)
-        fwd_view_key = ("fwd", eph.data_ptr(), seq_len, num_heads, total_chunks, plan.workspace_bytes, keep_core_for_bwd, need_grad, is_cp, keep_cp_h0_for_bwd, seq_num)
+        fwd_view_key = ("fwd", eph.data_ptr(), seq_len, num_heads, total_chunks, plan.workspace_bytes, keep_core_for_bwd, need_grad, is_cp, keep_cp_h0_for_bwd, seq_num if has_in_prefix else 0)
         cached_views = arena.views.get(fwd_view_key)
         if cached_views is None:
             sv_c = tuple(eph[off:off + sz] for off, sz in scratch_slices)
@@ -992,7 +992,9 @@ class MegaKda(_KdaRuntime):
                 cp_hm_c = eph[cp_hm_off:cp_hm_off + cp_hm_sz]
                 cp_tmpb_c = eph[cp_tmpb_off:cp_tmpb_off + cp_tmpb_sz]
                 cp_conv_eph_c = None if need_grad else eph[cp_conv_off:cp_conv_off + cp_conv_sz]
-                cp_h0_eph_c = None if keep_cp_h0_for_bwd else eph[cp_h0_off:cp_h0_off + cp_h0_sz]
+                cp_h0_eph_c = None
+                if has_in_prefix and not keep_cp_h0_for_bwd:
+                    cp_h0_eph_c = eph[cp_h0_off:cp_h0_off + cp_h0_sz]
             else:
                 cp_hm_c = cp_tmpb_c = cp_conv_eph_c = cp_h0_eph_c = None
             cached_views = (sv_c, core_views, ocore_eph_c, orstd_eph_c, cp_hm_c, cp_tmpb_c, cp_conv_eph_c, cp_h0_eph_c)
@@ -1021,7 +1023,11 @@ class MegaKda(_KdaRuntime):
                 cp_conv_state_saved = cp_conv_state_t
             else:
                 cp_conv_state_t = cp_conv_eph_c
-            if keep_cp_h0_for_bwd:
+            # A document starting on this rank has no incoming state. The
+            # convolution halo still writes its zero history into a real buffer.
+            if not has_in_prefix:
+                cp_h0_t = dummies["pad512"]
+            elif keep_cp_h0_for_bwd:
                 cp_h0_t = torch.empty((seq_num, num_heads, 128, 128), dtype=torch.float32, device=device)
                 cp_h0_saved = cp_h0_t
             else:
@@ -1243,10 +1249,11 @@ class MegaKda(_KdaRuntime):
             eph_total += align_up(cp_dhm_sz, 512)
             cp_tmpb_off = eph_total
             eph_total += align_up(cp_tmpb_sz, 512)
-            cp_dht_off = eph_total
-            eph_total += align_up(cp_dht_sz, 512)
+            if has_out_suffix:
+                cp_dht_off = eph_total
+                eph_total += align_up(cp_dht_sz, 512)
         eph = arena.reserve(eph_total, device)
-        bwd_view_key = ("bwd", eph.data_ptr(), seq_len, num_heads, total_chunks, num_vecs, plan.workspace_bytes, is_recompute, is_cp, seq_num)
+        bwd_view_key = ("bwd", eph.data_ptr(), seq_len, num_heads, total_chunks, num_vecs, plan.workspace_bytes, is_recompute, is_cp, seq_num if has_out_suffix else 0)
         cached_bviews = arena.views.get(bwd_view_key)
         if cached_bviews is None:
             bwd_arena_c = eph[:bwd_bytes]
@@ -1259,7 +1266,7 @@ class MegaKda(_KdaRuntime):
             if is_cp:
                 cp_dhm_c = eph[cp_dhm_off:cp_dhm_off + cp_dhm_sz]
                 cp_tmpb_c = eph[cp_tmpb_off:cp_tmpb_off + cp_tmpb_sz]
-                cp_dht_c = eph[cp_dht_off:cp_dht_off + cp_dht_sz]
+                cp_dht_c = eph[cp_dht_off:cp_dht_off + cp_dht_sz] if has_out_suffix else None
             else:
                 cp_dhm_c = cp_tmpb_c = cp_dht_c = None
             cached_bviews = (bv_c, recomp_cv_c, cp_dhm_c, cp_tmpb_c, cp_dht_c)
@@ -1319,7 +1326,8 @@ class MegaKda(_KdaRuntime):
             pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
             cp_conv_buf = cp_conv_state_saved.contiguous() if cp_conv_state_saved is not None else dummies["pad512"]
             cp_h0_buf = cp_h0_saved.contiguous() if cp_h0_saved is not None else dummies["pad512"]
-            cp_extra_bufs = [pool.send, pool.recv, cp_conv_buf, cp_dhm_c, cp_tmpb_c, cp_dht_c, cp_h0_buf]
+            cp_dht_buf = cp_dht_c if has_out_suffix else dummies["pad512"]
+            cp_extra_bufs = [pool.send, pool.recv, cp_conv_buf, cp_dhm_c, cp_tmpb_c, cp_dht_buf, cp_h0_buf]
 
         buffers: list[torch.Tensor] = [
             subtasks_i32,

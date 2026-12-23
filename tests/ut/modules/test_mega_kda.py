@@ -1050,3 +1050,30 @@ def test_document_count_changes_reuse_schedule_and_match_fresh_workspace(backwar
             with patch.object(plan, key, OrderedDict()):
                 assert result == build(**args)
         assert len(cache) == 1
+
+
+@cpu_test
+@pytest.mark.parametrize("mode", ["save", "recompute"])
+def test_cp_state_storage_follows_document_edges(mode):
+    """Rotate edge directions with the same local chunk count on one shared arena."""
+    from contextlib import nullcontext
+
+    x = torch.ones(64, 256, dtype=torch.bfloat16, requires_grad=True)
+    with patch.object(kda.dist, "is_initialized", return_value=True), \
+         patch.object(kda.dist, "get_world_size", return_value=4), patch.object(kda.dist, "get_rank", return_value=1):
+        layer = kda.MegaKda(num_heads=2, device="cpu", cp_size=4, cp_rank=1, save_mode=mode)
+    pool = SimpleNamespace(send=torch.empty(512), recv=torch.empty(512))
+    with patch.object(kda, "_detect_num_cube_cores", return_value=32), \
+         patch.object(torch.accelerator, "current_stream", return_value=SimpleNamespace(stream_id=0)), \
+         patch.object(kda.FsCpShmemPool, "get_buffers", return_value=pool), \
+         patch.object(kda.FsCpShmemPool, "submission", return_value=nullcontext()), \
+         patch.object(kda, "mega_kda_950_op") as launch:
+        for start, end in ((64, 128), (32, 128), (32, 160), (64, 160), (64, 128)):
+            y = layer(x, x, x, x, x[:, :2].contiguous(), x, cu_seqlens=(0, start, 96, end, 256))
+            fwd = launch.call_args.args[0]
+            y.sum().backward()
+            bwd = launch.call_args.args[0]
+            assert fwd[-1].nbytes == (2 * 2 * 128 * 128 * 4 if start < 64 else 512)
+            assert bwd[-2].nbytes == (2 * 2 * 128 * 128 * 2 if end > 128 else 512)
+            assert bwd[-1].nbytes == (fwd[-1].nbytes if mode == "recompute" else 512)
+            assert fwd[-4].nbytes == 2 * 3 * 3 * 128 * 2
