@@ -1017,7 +1017,11 @@ def test_a2_partition_preserves_head_pairs_and_greedy_ties():
     bounds = tiling._compute_a2_balanced_core_bounds
     assert bounds((1, 9), 4, 4) == [2, 4, 6, 8]
     assert bounds((1, 9), 3, 4) == [2, 3, 5, 6]
-    assert bounds((3, 1, 5), 3, 3) == [5, 8, 9]
+    counts = [3, 1, 5]
+    bounds(counts, 3, 3).clear()
+    assert bounds(tuple(counts), 3, 3) == [5, 8, 9]
+    counts[0] = 0
+    assert bounds(counts, 3, 3) == []
     assert bounds((2, 2), 6, 4) == [4, 8, 10, 12]
     assert bounds((1, 0), 6, 2) == []
     assert bounds((1,), 3, 3) == []

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Sequence
+from functools import lru_cache
 from itertools import accumulate
 import ctypes
 import struct
@@ -535,12 +536,18 @@ def _compute_a2_balanced_core_bounds(
     num_cores: int,
 ) -> list[int]:
     """Mirror FLA ChunkFwdHTilingProcessor::FillBalancedCoreBounds for varlen load balancing."""
+    return list(_a2_bounds(tuple(seq_chunk_counts or ()), num_heads, num_cores))
+
+
+@lru_cache(maxsize=8)
+def _a2_bounds(seq_chunk_counts: tuple[int, ...], num_heads: int, num_cores: int) -> tuple[int, ...]:
+    """Share only immutable partitions between forward and recompute."""
     if not seq_chunk_counts or num_cores <= 0 or num_cores > KDA950_A2_MAX_CORE_BOUNDS:
-        return []
+        return ()
     pairs = (num_heads + 1) // 2
     units = len(seq_chunk_counts) * pairs
     if units < num_cores or min(seq_chunk_counts) <= 0:
-        return []
+        return ()
 
     def task_end(unit: int) -> int:
         # A document with an odd head count ends in a single-head unit.
@@ -549,14 +556,17 @@ def _compute_a2_balanced_core_bounds(
 
     if units == num_cores:
         if num_heads % 2 == 0:
-            return list(range(2, 2 * units + 1, 2))
-        return [task_end(i) for i in range(1, units + 1)]
+            return tuple(range(2, 2 * units + 1, 2))
+        return tuple(task_end(i) for i in range(1, units + 1))
 
     # Jump to each greedy split instead of rescanning every head at each cap.
     widths = (2,) * (num_heads // 2) + (1,) * (num_heads % 2)
     weights = [width * count for count in seq_chunk_counts for width in widths]
     prefix = list(accumulate(weights, initial=0))
-    lo, hi = max(max(weights), (prefix[-1] + num_cores - 1) // num_cores), prefix[-1]
+    average = (prefix[-1] + num_cores - 1) // num_cores
+    largest = max(weights)
+    # At this upper bound, each nonfinal greedy group consumes at least the average.
+    lo, hi = max(largest, average), average + largest - 1
     while lo < hi:
         cap = (lo + hi) // 2
         end = 0
@@ -574,7 +584,7 @@ def _compute_a2_balanced_core_bounds(
         # Reserve at least one complete unit per remaining core, as FLA does.
         end = bisect_right(prefix, prefix[end] + lo, end + 1, units - remaining + 1) - 1
         bounds.append(task_end(end))
-    return bounds
+    return tuple(bounds)
 
 
 def pack_a2_tiling(
@@ -1101,7 +1111,7 @@ def pack_cp_shmem_tiling(
     )
 
 
-def bind_sequence_tilings(plan, stages, previous, layout, workspace) -> tuple[bytes, int]:
+def bind_sequence_tilings(plan, stages, previous, layout, workspace, offsets) -> tuple[bytes, int]:
     """Bind the current batch without changing an existing queue or saved forward."""
     from hyper_multicore.scheduler.config import TaskType
 
@@ -1110,7 +1120,7 @@ def bind_sequence_tilings(plan, stages, previous, layout, workspace) -> tuple[by
               or layout.rows != previous.rows or layout.beta_stream != previous.beta_stream)
     ws_bytes = plan.workspace_bytes
     if resize:
-        ws_bytes = _resize_records(plan, result, layout, workspace)
+        ws_bytes = _resize_records(plan, result, layout, workspace, offsets)
     windows = ()
     window = 0
     if layout.windows and (resize or previous.windows != layout.windows):
@@ -1147,7 +1157,7 @@ def bind_sequence_tilings(plan, stages, previous, layout, workspace) -> tuple[by
     return bytes(result), ws_bytes
 
 
-def _resize_records(plan, records, layout, workspace) -> int:
+def _resize_records(plan, records, layout, workspace, offsets) -> int:
     """Only varlen plans with the same stage topology can reach this path."""
     from hyper_multicore.scheduler.config import TaskType
 
@@ -1163,7 +1173,9 @@ def _resize_records(plan, records, layout, workspace) -> int:
         cp.seqNum = docs
         if workspace is not None:
             cp.seqLen = rows
-    for off in range(0, len(records), KDA950_SUBTASK_SLOT_BYTES):
+    if offsets is None:
+        offsets = range(0, len(records), KDA950_SUBTASK_SLOT_BYTES)
+    for off in offsets:
         rec = Kda950SubtaskRecordC.from_buffer(records, off)
         pos = off + Kda950SubtaskRecordC.tiling_bytes.offset
         kind = rec.kind

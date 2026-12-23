@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import struct
 from typing import NamedTuple
 
@@ -461,9 +461,25 @@ class _PlanTemplate:
     stages: tuple[_Stage, ...]
     workspace: _BackwardWorkspace | None = None
 
+    @cached_property
+    def document_offsets(self) -> tuple[int, ...]:
+        """At fixed token count, skip projections except for the Stream-K workspace."""
+        kinds = {TaskType.TASK_KDA_CONV, TaskType.TASK_KDA_CONV_GRAD, TaskType.TASK_KDA_FS_PARAM_REDUCE,
+                 TaskType.TASK_KDA_FS_FWD_PREPARE, TaskType.TASK_KDA_FS_BWD_PREPARE,
+                 TaskType.TASK_KDA_FS_BWD_DHU, TaskType.TASK_KDA_FS_BWD_FINALIZE}
+        offsets = []
+        for off in range(0, len(self.plan.subtask_bytes), KDA950_SUBTASK_SLOT_BYTES):
+            kind, flags = struct.unpack_from("=II", self.plan.subtask_bytes, off)
+            if kind in kinds or (kind == TaskType.TASK_MATMUL and flags == KDA950_BF16_STREAMK_TN):
+                offsets.append(off)
+        return tuple(offsets)
+
     @lru_cache(maxsize=BINDING_LIMIT)
     def bind(self, layout: _Layout):
-        records, ws_bytes = bind_sequence_tilings(self.plan, self.stages, self.layout, layout, self.workspace)
+        offsets = self.document_offsets if layout.rows == self.layout.rows else None
+        records, ws_bytes = bind_sequence_tilings(
+            self.plan, self.stages, self.layout, layout, self.workspace, offsets,
+        )
         tiles = self.plan.tile_requests if layout.rows == self.layout.rows else projection_tiles(records)
         return replace(self.plan, subtask_bytes=records, workspace_bytes=ws_bytes, tile_requests=tiles)
 
