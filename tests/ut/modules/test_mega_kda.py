@@ -1111,3 +1111,26 @@ def test_rotating_layouts_reuse_readonly_bindings_and_evict_safely():
         assert result == saved and result.cache_token is not saved.cache_token
         assert len(arena.records) == plan.BINDING_LIMIT
         assert len(layer._plan_device_cache) == len(arena.queues) == 1
+
+
+@cpu_test
+@pytest.mark.parametrize("recompute", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+def test_packed_backward_rebinds_rows_without_reusing_gemm_shapes(recompute, stream):
+    args = dict(_shape(), is_varlen=True, low_rank_hidden=4096, o_proj_n_out=4096,
+                cp_size=8, cp_rank=2, has_in_prefix=True, has_out_suffix=True, seq_num=2,
+                is_recompute=recompute, project_qkv=True, project_beta=True, input_width=4096,
+                weight_grads=(True,) * 4)
+    build = plan.build_kda950_bwd_plan
+    with patch.object(plan, "_BWD_PLAN_CACHE", OrderedDict()) as cache:
+        for rows in (8192, 8193, 16384, 8192, 4096, 3968, 2048, 512, 384):
+            cut = rows // 3
+            counts = ((cut + 63) // 64, (rows - cut + 63) // 64)
+            tile = (bytes([rows % 251]) * 64, rows % 2, rows * 4) if stream else None
+            args.update(seq_len=rows, total_chunks=sum(counts), seq_chunk_counts=counts,
+                        last_seg_start=cut, first_seg_end=cut, beta_stream=tile)
+            warm = build(**args)
+            with patch.object(plan, "_BWD_PLAN_CACHE", OrderedDict()):
+                assert warm == build(**args)
+            if rows >= 8192:
+                assert len(cache) == 1

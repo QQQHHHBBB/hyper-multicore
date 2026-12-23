@@ -285,6 +285,15 @@ def _compile_schedule(
 _StreamK = tuple[bytes, int, int]  # compact tiling, L2 policy, workspace bytes
 
 
+def _narrow_tile(rows: int, workers: int) -> int:
+    if rows % 128 == 0:
+        if rows <= 64 * workers:
+            return KDA950_BF16_GEMM_TILE_M64_N128
+        if rows <= 128 * workers:
+            return KDA950_BF16_GEMM_TILE_M128_N128
+    return 0
+
+
 class _PlanBuilder:
     """Collect the schedule separately from each layout's subtask records."""
 
@@ -359,11 +368,8 @@ class _PlanBuilder:
         tile = 0
         # One wave for narrow gate outputs or dMid. Preserve the full reduction.
         narrow = (layout == "NN" and n == 128) or (layout == "NT" and n <= 128)
-        if narrow and k >= 4096 and k % 256 == 0 and m % 128 == 0:
-            if m <= 64 * workers:
-                tile = KDA950_BF16_GEMM_TILE_M64_N128
-            elif m <= 128 * workers:
-                tile = KDA950_BF16_GEMM_TILE_M128_N128
+        if narrow and k >= 4096 and k % 256 == 0:
+            tile = _narrow_tile(m, workers)
         # A narrow dW can have fewer output tiles than workers. Keep the original K loop.
         if layout == "TN" and min(m, n) <= 128 and max(m, n) % 128 == 0:
             if (max(m, n) + 255) // 256 < workers:
@@ -431,12 +437,14 @@ class _Layout(NamedTuple):
     sequences: int
     chunks: int
     windows: tuple[int, ...] = ()
+    rows: int = 0
+    beta_stream: _StreamK | None = None
 
 
 class _BackwardWorkspace(NamedTuple):
     heads: int
     before_a6: int
-    stream_bytes: int
+    input_width: int
 
 
 # Bound the number of immutable bindings across all shapes and both directions.
@@ -456,7 +464,8 @@ class _PlanTemplate:
     @lru_cache(maxsize=BINDING_LIMIT)
     def bind(self, layout: _Layout):
         records, ws_bytes = bind_sequence_tilings(self.plan, self.stages, self.layout, layout, self.workspace)
-        return replace(self.plan, subtask_bytes=records, workspace_bytes=ws_bytes)
+        tiles = self.plan.tile_requests if layout.rows == self.layout.rows else projection_tiles(records)
+        return replace(self.plan, subtask_bytes=records, workspace_bytes=ws_bytes, tile_requests=tiles)
 
 
 def _lookup_plan(cache, key, layout):
@@ -1601,13 +1610,17 @@ def build_kda950_bwd_plan(
         conv_history is None and not chunk and not fold_beta and is_cp and is_varlen
         and has_in_prefix and 0 < prefix_history <= 3
     )
+    # Packed backward changes its queue only at ConvGrad blocking and dX
+    # add-worker boundaries. Keep narrow GEMM flags in the template key too.
+    rebind_rows = is_varlen and chunk is None and not fold_beta
+    row_key = (seq_len >= 512, seq_len >= 128 * num_cubes, _narrow_tile(seq_len, num_cubes))
     cache_key = (
         chunk,
-        conv_history, beta_stream,
+        conv_history, len(beta_stream[0]) if beta_stream else None,
         fold_beta,
         int(num_cubes),
         int(num_heads),
-        int(seq_len),
+        row_key if rebind_rows else int(seq_len),
         None if is_varlen and chunk is None else (int(total_chunks), int(seq_num)),
         bool(is_varlen),
         float(scale),
@@ -1629,7 +1642,8 @@ def build_kda950_bwd_plan(
         short_suffix,
     )
     layout = _Layout(eff_first_seg_end if is_cp else 0, int(last_seg_start) if is_cp else 0,
-                     seq_chunk_counts if is_varlen and is_recompute else None, seq_num, total_chunks)
+                     seq_chunk_counts if is_varlen and is_recompute else None, seq_num, total_chunks,
+                     rows=seq_len, beta_stream=beta_stream)
     cached = _lookup_plan(_BWD_PLAN_CACHE, cache_key, layout)
     if cached is not None:
         return cached
@@ -2139,7 +2153,7 @@ def build_kda950_bwd_plan(
             tile_requests=projection_tiles(subtask_bytes),
         )
         _BWD_PLAN_CACHE[cache_key] = _PlanTemplate(
-            layout, plan, pb.layout_stages(), _BackwardWorkspace(num_heads, pre_a6_bytes, beta_stream[2] if beta_stream else 0),
+            layout, plan, pb.layout_stages(), _BackwardWorkspace(num_heads, pre_a6_bytes, input_width),
         )
         while len(_BWD_PLAN_CACHE) > _BWD_PLAN_CACHE_LIMIT:
             _BWD_PLAN_CACHE.popitem(last=False)

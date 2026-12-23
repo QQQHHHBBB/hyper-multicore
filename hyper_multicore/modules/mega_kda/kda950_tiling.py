@@ -1106,7 +1106,8 @@ def bind_sequence_tilings(plan, stages, previous, layout, workspace) -> tuple[by
     from hyper_multicore.scheduler.config import TaskType
 
     result = bytearray(plan.subtask_bytes)
-    resize = (layout.sequences, layout.chunks) != (previous.sequences, previous.chunks)
+    resize = (layout.sequences != previous.sequences or layout.chunks != previous.chunks
+              or layout.rows != previous.rows or layout.beta_stream != previous.beta_stream)
     ws_bytes = plan.workspace_bytes
     if resize:
         ws_bytes = _resize_records(plan, result, layout, workspace)
@@ -1137,6 +1138,8 @@ def bind_sequence_tilings(plan, stages, previous, layout, workspace) -> tuple[by
             a2 = A2FwdHTilingC.from_buffer(result, pos)
             if resize:
                 a2.batch = a2.tokenBatch = layout.sequences
+                if workspace is not None:
+                    a2.seqlen = layout.rows
             if previous.chunk_counts != layout.chunk_counts:
                 bounds = _compute_a2_balanced_core_bounds(layout.chunk_counts, a2.kNumHead, stage.count)
                 a2.coreBoundCount = len(bounds)
@@ -1148,46 +1151,78 @@ def _resize_records(plan, records, layout, workspace) -> int:
     """Only varlen plans with the same stage topology can reach this path."""
     from hyper_multicore.scheduler.config import TaskType
 
-    docs, chunks = layout.sequences, layout.chunks
+    docs, chunks, rows = layout.sequences, layout.chunks, layout.rows
     ws_bytes = plan.workspace_bytes
     if workspace is not None:
         gate, bias, a6_size = _a6_workspace(plan.num_cube_cores, chunks, workspace.heads)
         stream_offset = align_up(max(workspace.before_a6, a6_size), 512)
-        ws_bytes = stream_offset + workspace.stream_bytes
+        ws_bytes = stream_offset + (layout.beta_stream[2] if layout.beta_stream else 0)
     for slot in plan.cp_gen_record_indices:
         pos = slot * KDA950_SUBTASK_SLOT_BYTES + Kda950SubtaskRecordC.tiling_bytes.offset
-        CpShmemTilingC.from_buffer(records, pos).seqNum = docs
+        cp = CpShmemTilingC.from_buffer(records, pos)
+        cp.seqNum = docs
+        if workspace is not None:
+            cp.seqLen = rows
     for off in range(0, len(records), KDA950_SUBTASK_SLOT_BYTES):
         rec = Kda950SubtaskRecordC.from_buffer(records, off)
         pos = off + Kda950SubtaskRecordC.tiling_bytes.offset
         kind = rec.kind
         if kind == TaskType.TASK_KDA_CONV:
-            ShortConvTilingC.from_buffer(records, pos).seqNum = docs
+            conv = ShortConvTilingC.from_buffer(records, pos)
+            conv.seqNum = docs
+            if workspace is not None:
+                conv.seqLen = rows
         elif kind == TaskType.TASK_KDA_FS_FWD_PREPARE:
             a1 = A1PrepareRuntimeTilingC.from_buffer(records, pos)
             a1.seqNum, a1.totalChunks = docs, chunks
+            if workspace is not None:
+                a1.seqLen = rows
         elif kind == TaskType.TASK_KDA_FS_BWD_PREPARE:
             a4 = A4BwdPrepareTilingC.from_buffer(records, pos)
-            a4.seqNum = docs
+            a4.seqNum, a4.T = docs, rows
             a4.totalChunkNum = a4.chunkTaskNum = chunks
             a4.workTaskNum = a4.headWindowNum * chunks
         elif kind == TaskType.TASK_KDA_FS_BWD_DHU:
             a5 = A5BwdDhuTilingC.from_buffer(records, pos)
-            a5.seqNum = docs
+            a5.seqNum, a5.T = docs, rows
+            a5.chunkNumForT = (rows + 63) // 64
             a5.totalChunkNum = a5.chunkTaskNum = chunks
             _set_dhu_partition(a5, a5.HK, docs, plan.num_cube_cores)
         elif kind == TaskType.TASK_KDA_FS_BWD_FINALIZE:
             a6 = A6BwdFinalizeTilingC.from_buffer(records, pos)
-            a6.seqNum = docs
+            a6.seqNum, a6.T = docs, rows
             a6.totalChunkNum = a6.chunkTaskNum = chunks
             a6.workTaskNum = a6.headWindowNum * chunks
             a6.gatePartialOffset, a6.dtBiasPartialOffset = gate, bias
         elif kind in (TaskType.TASK_KDA_CONV_GRAD, TaskType.TASK_KDA_FS_PARAM_REDUCE):
             # Attention-only reduction records have a different ABI and keep their exact key.
-            ShortConvTilingC.from_buffer(records, pos).seqNum = docs
+            conv = ShortConvTilingC.from_buffer(records, pos)
+            conv.seqNum, conv.seqLen = docs, rows
             rec.extra_u64[1:4] = (chunks, gate, bias)
+        elif workspace is None:
+            continue
+        elif kind == TaskType.TASK_KDA_FS_CP_BWD_INIT:
+            CpPreProcessBwdTilingC.from_buffer(records, pos).seqLen = rows
+        elif kind == TaskType.TASK_KDA_NORM_GRAD:
+            norm = GatedRmsNormTilingC.from_buffer(records, pos)
+            norm.seqLen = norm.rowCount = rows
+        elif kind == TaskType.TASK_ADD_CUSTOM:
+            elements = rows * workspace.input_width
+            rec.extra_u64[0] = elements
+            if rec.extra_u64[1]:
+                rec.extra_u64[1] = elements
         elif kind == TaskType.TASK_MATMUL and rec.flags == KDA950_BF16_STREAMK_TN:
-            rec.extra_u64[0] = stream_offset
+            data, policy, _ = layout.beta_stream
+            rec.extra_u64[:2] = (stream_offset, policy)
+            records[pos:pos + len(data)] = data
+        elif kind == TaskType.TASK_MATMUL:
+            tile = Bf16GemmTilingC.from_buffer(records, pos)
+            if tile.layout == KDA950_BF16_GEMM_TN:
+                tile.k = rows  # dW packed destination offsets do not depend on rows.
+            else:
+                tile.m = rows
+                if rec.extra_u64[2]:  # Second BF16 dX plane, byte offset.
+                    rec.extra_u64[2] = rows * tile.n * 2
     return ws_bytes
 
 
