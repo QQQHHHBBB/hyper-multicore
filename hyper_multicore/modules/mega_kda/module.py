@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import lru_cache, wraps
 import math
 import operator
@@ -160,11 +160,14 @@ def _slice_bwd_scratch_specs(
 
 
 def _upload_plan(
-    plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device,
+    plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    records = plan.subtask_bytes
+    if context is not None:
+        records = apply_cann_tiles(records, device, plan.num_cube_cores, context)
     runtime_u8 = _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
     # CP generations are patched in-place on NPU with index_fill_.
-    subtasks_i32 = _upload_metadata(torch.frombuffer(bytearray(plan.subtask_bytes), dtype=torch.int32), device)
+    subtasks_i32 = _upload_metadata(torch.frombuffer(bytearray(records), dtype=torch.int32), device)
     gen_idx_t: torch.Tensor | None = None
     if plan.cp_gen_record_indices:
         stride_i32 = KDA950_SUBTASK_SLOT_BYTES // 4
@@ -225,14 +228,14 @@ class _ScratchArena:
         return val
 
     def get_template(
-        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device,
+        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = plan.cache_token
+        key = (plan.cache_token, context)
         cached = self.templates.get(key)
         if cached is not None:
             self.templates.move_to_end(key)
             return cached
-        template = _upload_plan(plan, device)
+        template = _upload_plan(plan, device, context)
         self.templates[key] = template
         if len(self.templates) > 128:
             self.templates.popitem(last=False)
@@ -270,7 +273,26 @@ class _SequenceMetadata:
     spans: tuple[tuple[int, int], ...] | None
     prefix_history: int
     global_cu: tuple[int, ...] | None
-    tiling_context: tuple[Any, ...] | None = None
+
+
+@lru_cache(maxsize=64)
+def _sequence_geometry(cu: tuple[int, ...] | None, seq_len: int, cp_size: int, rank: int) -> _SequenceMetadata:
+    """Reuse validated boundaries by value, never by the address of a mutable tensor."""
+    local, incoming, outgoing, zero = slice_cp_snapshot(cu, seq_local=seq_len, cp_size=cp_size, cp_rank=rank)
+    history = 0
+    if incoming and cu is not None:
+        boundary = rank * seq_len
+        history = boundary - cu[bisect_left(cu, boundary) - 1]
+    spans = state_document_spans(cu, seq_len, rank) if cp_size > 1 else None
+    return _SequenceMetadata(seq_len, cp_size, rank, local, incoming, outgoing, zero, spans, history, cu)
+
+
+def _projection_context(device: torch.device):
+    """Only NPU projection plans need a live eager tiling key."""
+    if device.type != "npu":
+        return None
+    from hyper_multicore.tasks._cann_tiling import tiling_cache_context
+    return tiling_cache_context()
 
 
 class _MegaKda950AutogradFn(torch.autograd.Function):
@@ -374,7 +396,6 @@ class _KdaRuntime(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.share_pool = True
-        self.use_cann_tiling = False
         self._num_cube_cores_override = None
         self._dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
         self._plan_device_cache: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
@@ -421,17 +442,6 @@ class _KdaRuntime(nn.Module):
             cache["unit_beta"] = ones
         return ones[:length].view(tokens, heads)
 
-    def _tiling_context(self, sequence: _SequenceMetadata | None = None):
-        if not self.use_cann_tiling:
-            return None
-        if sequence is not None and sequence.tiling_context is not None:
-            return sequence.tiling_context
-        from hyper_multicore.tasks._cann_tiling import tiling_cache_context
-        context = tiling_cache_context()
-        if context is None:
-            raise RuntimeError("MegaKda CANN tiling requires an eager TBE compile context")
-        return context
-
     def _beta_stream_k(self, weight, rows, cubes, context, *, backward=False):
         if weight is None or context is None or self.beta_mode != "scalar":
             return None
@@ -442,7 +452,6 @@ class _KdaRuntime(nn.Module):
 
     def _get_plan_device_resources(
         self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context=None,
-        *, captured: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         key = (plan.cache_token, device, context)
         cached = self._plan_device_cache.get(key)
@@ -450,16 +459,10 @@ class _KdaRuntime(nn.Module):
             self._plan_device_cache.move_to_end(key)
             return cached
         arena = self._arenas.get(device) if self.share_pool else None
-        if context is not None:
-            # Never publish a newly compiled plan under a stale batch snapshot.
-            if captured and context != self._tiling_context():
-                raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
-            records = apply_cann_tiles(plan.subtask_bytes, device, plan.num_cube_cores, context)
-            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(replace(plan, subtask_bytes=records), device)
-        elif arena is None:
-            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device)
+        if arena is None:
+            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device, context)
         else:
-            runtime, subtasks, gen_idx_t = arena.get_template(plan, device)
+            runtime, subtasks, gen_idx_t = arena.get_template(plan, device, context)
             # The native ABI marks runtime and task buffers writable. Never submit the
             # shared originals, even when a plan has no CP generation fields.
             runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
@@ -531,7 +534,6 @@ class MegaKda(_KdaRuntime):
         head_groups: int = 2,
         beta_mode: str = "scalar",
         a3_use_aiv_mover: bool = False,
-        use_cann_tiling: bool = False,
         num_cube_cores: int | None = None,
         cp_size: int = 1,
         cp_rank: int = 0,
@@ -585,7 +587,6 @@ class MegaKda(_KdaRuntime):
             raise ValueError("beta_mode must be 'scalar' or 'channel'")
         self.beta_mode = beta_mode
         self.a3_use_aiv_mover = bool(a3_use_aiv_mover)
-        self.use_cann_tiling = bool(use_cann_tiling)
         self._num_cube_cores_override = num_cube_cores
         self.cp_size = int(cp_size)
         self.cp_rank = int(cp_rank)
@@ -623,17 +624,18 @@ class MegaKda(_KdaRuntime):
         if cu_seqlens is None:
             return None
         if isinstance(cu_seqlens, torch.Tensor):
+            # Device-only boundaries require a host snapshot for CP routing and workspace sizes.
             cu_seqlens = cu_seqlens.detach().cpu().tolist()
         try:
             cu = tuple(map(operator.index, cu_seqlens))
         except TypeError as exc:
             raise ValueError("cu_seqlens must be a 1D sequence of integers") from exc
+        if not allow_empty:
+            # The geometry cache validates strict boundaries on every miss.
+            return cu
         expected = seq_len * self.cp_size
-        if len(cu) < 2 or cu[0] != 0 or cu[-1] != expected or any(
-            a > b or (a == b and not allow_empty) for a, b in zip(cu, cu[1:])
-        ):
-            order = "nondecreasing" if allow_empty else "strictly increasing"
-            raise ValueError(f"Expected {order} cu_seqlens [0, ..., {expected}], got {cu}")
+        if len(cu) < 2 or cu[0] != 0 or cu[-1] != expected or any(a > b for a, b in zip(cu, cu[1:])):
+            raise ValueError(f"Expected nondecreasing cu_seqlens [0, ..., {expected}], got {cu}")
         return cu
 
     def _conv_history(
@@ -670,25 +672,11 @@ class MegaKda(_KdaRuntime):
         return history.contiguous(), cu
 
     def prepare_sequence_metadata(
-        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int, *, capture_tiling: bool = False,
+        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int,
     ) -> _SequenceMetadata:
-        """Snapshot rank geometry and optionally the eager CANN configuration for this batch.
-
-        With capture_tiling, keep the compile configuration fixed through backward.
-        Prepare a fresh snapshot before using a different configuration.
-        """
+        """Read device boundaries once per batch and reuse the snapshot across layers."""
         cu = self._normalize_cu_seqlens(cu_seqlens, seq_len)
-        local, incoming, outgoing, zero = slice_cp_snapshot(
-            cu, seq_local=seq_len, cp_size=self.cp_size, cp_rank=self.cp_rank,
-        )
-        history = 0
-        if incoming and cu is not None:
-            boundary = self.cp_rank * seq_len
-            history = boundary - cu[bisect_left(cu, boundary) - 1]
-        spans = state_document_spans(cu, seq_len, self.cp_rank) if self.cp_size > 1 else None
-        context = self._tiling_context() if capture_tiling else None
-        return _SequenceMetadata(seq_len, self.cp_size, self.cp_rank, local, incoming, outgoing, zero,
-                                 spans, history, cu, context)
+        return _sequence_geometry(cu, seq_len, self.cp_size, self.cp_rank)
 
     def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params, gates, qkv_weights, b_weight) -> None:
         """Check typed slots before the bridge erases shapes and dtypes."""
@@ -705,11 +693,11 @@ class MegaKda(_KdaRuntime):
         for name, tensor in (("q", q), ("k", k), ("v", v)):
             check(name, tensor, shape)
         check("beta", beta, shape if self.beta_mode == "channel" else (*shape[:-1], self.num_heads))
-        if b_weight is not None:
+        if b_weight is not None or qkv_weights:
             check("hidden_states", hidden, (*shape[:-1], hidden.shape[-1]))
+        if b_weight is not None:
             check("b_proj_weight", b_weight, (beta.shape[-1], hidden.shape[-1]))
         if qkv_weights:
-            check("hidden_states", hidden, (*shape[:-1], hidden.shape[-1]))
             for name, weight in zip(("q", "k", "v"), qkv_weights, strict=True):
                 check(name + "_proj_weight", weight, (hd, hidden.shape[-1]))
         if gates is None:
@@ -722,7 +710,8 @@ class MegaKda(_KdaRuntime):
             if hidden is None or hidden.ndim not in (2, 3) or hidden.shape[-1] <= 0:
                 raise ValueError("Low-rank gates require hidden_states with shape [S, K] or [1, S, K]")
             width = hidden.shape[-1]
-            check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
+            if not qkv_weights and b_weight is None:
+                check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
             for name, weight in zip(("f_a", "f_b", "g_a", "g_b"), gates, strict=True):
                 check(name, weight, (self.head_dim, width) if name.endswith("_a") else (hd, self.head_dim))
         elif g_out is not None:
@@ -735,7 +724,8 @@ class MegaKda(_KdaRuntime):
             if hidden.ndim not in (2, 3) or hidden.shape[-1] <= 0:
                 raise ValueError("hidden_states must have shape [S, K] or [1, S, K] with K > 0")
             width = hidden.shape[-1]
-            check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
+            if not qkv_weights and b_weight is None:
+                check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
             check("g_proj_weight", g_weight, (hd, width))
         if o_weight is not None:
             if o_weight.ndim != 2 or o_weight.shape[0] <= 0:
@@ -848,7 +838,8 @@ class MegaKda(_KdaRuntime):
             o_proj_extra_bufs = [wo, y_out_t]
 
         fold_beta = int(self.beta_mode == "channel")
-        context = self._tiling_context(sequence)
+        has_projection = qkv_weights or b_proj_weight is not None or gate_weights or g_proj_k_in or o_proj_n_out
+        context = _projection_context(device) if has_projection else None
         plan = build_kda950_fwd_plan(
             beta_stream=self._beta_stream_k(b_proj_weight, seq_len, num_cubes, context),
             conv_history=min(sequence.prefix_history, 3) if history is not None else None,
@@ -887,7 +878,7 @@ class MegaKda(_KdaRuntime):
         )
 
         runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(
-            plan, device, context, captured=sequence.tiling_context is not None,
+            plan, device, context,
         )
         events_u8.zero_()
 
@@ -1120,7 +1111,7 @@ class MegaKda(_KdaRuntime):
 
         fold_beta = int(self.beta_mode == "channel")
         projections = (*qkv_weights, b_proj_weight) if b_proj_weight is not None else qkv_weights
-        context = self._tiling_context(sequence)
+        context = _projection_context(device) if projections or gates or fuse_g_proj or fuse_o_proj else None
         # The embedded Stream-K copy path requires aligned K slices.
         # Preserve the native reduction for dW on an unaligned token tail.
         native_dw = (b_proj_weight is not None and weight_grads[-1] and context is not None
@@ -1169,7 +1160,7 @@ class MegaKda(_KdaRuntime):
         )
 
         runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(
-            plan, device, context, captured=sequence.tiling_context is not None,
+            plan, device, context,
         )
         events_u8.zero_()
 
