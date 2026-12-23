@@ -411,7 +411,7 @@ class _PlanBuilder:
         """Retain just the records whose tilings depend on exact document cuts."""
         tasks = (TaskType.TASK_KDA_FS_CP_CONV_HALO, TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD,
                  TaskType.TASK_KDA_FS_CP_TRANSITION, TaskType.TASK_KDA_FS_CP_BWD_INIT,
-                 TaskType.TASK_KDA_FS_FWD_H)
+                 TaskType.TASK_KDA_FS_FWD_H, TaskType.TASK_KDA_FS_FWD_FINALIZE)
         return tuple(stage for stage in self._stages if stage.task in tasks)
 
     def finalize(self) -> tuple[bytes, bytes]:
@@ -426,6 +426,15 @@ class _Layout(NamedTuple):
     first_end: int
     last_start: int
     chunk_counts: tuple[int, ...] | None
+    sequences: int
+    chunks: int
+    windows: tuple[int, ...] = ()
+
+
+class _BackwardWorkspace(NamedTuple):
+    heads: int
+    before_a6: int
+    stream_bytes: int
 
 
 def _lookup_plan(cache, key, layout):
@@ -434,19 +443,16 @@ def _lookup_plan(cache, key, layout):
     if entry is None:
         return None
     cache.move_to_end(key)
-    previous, plan, stages = entry
+    previous, plan, stages, workspace = entry
     if previous != layout:
-        records = bind_sequence_tilings(
-            plan.subtask_bytes, stages, layout.first_end, layout.last_start,
-            layout.chunk_counts, previous.chunk_counts != layout.chunk_counts,
-        )
+        records, ws_bytes = bind_sequence_tilings(plan, stages, previous, layout, workspace)
         # replace also regenerates cache_token for device-side task binding.
-        plan = replace(plan, subtask_bytes=records)
-        cache[key] = (layout, plan, stages)
+        plan = replace(plan, subtask_bytes=records, workspace_bytes=ws_bytes)
+        cache[key] = (layout, plan, stages, workspace)
     return plan
 
 
-_FWD_PLAN_CACHE: OrderedDict[tuple, tuple[_Layout, Kda950FwdPlan, tuple[_Stage, ...]]] = OrderedDict()
+_FWD_PLAN_CACHE: OrderedDict[tuple, tuple[_Layout, Kda950FwdPlan, tuple[_Stage, ...], _BackwardWorkspace | None]] = OrderedDict()
 _FWD_PLAN_CACHE_LIMIT = 128
 
 
@@ -800,8 +806,7 @@ def build_kda950_fwd_plan(
         int(num_cubes),
         int(num_heads),
         int(seq_len),
-        int(total_chunks),
-        int(seq_num),
+        None if is_varlen and chunk is None else (int(total_chunks), int(seq_num)),
         bool(is_varlen),
         float(scale),
         float(lower_bound),
@@ -813,7 +818,8 @@ def build_kda950_fwd_plan(
         bool(store_final_state),
         int(g_proj_k_in),
         int(low_rank_hidden),
-        o_proj_blocks, chunk_ends, qkv_width, b_proj_width,
+        # Empty windows omit an A3 stage. Their positions are part of the queue.
+        o_proj_blocks, tuple(b > a for a, b in zip((0, *chunk_ends), chunk_ends)), qkv_width, b_proj_width,
         int(o_proj_n_out),
         int(cp_size),
         policy,
@@ -824,7 +830,7 @@ def build_kda950_fwd_plan(
         bool(zero_trans) if is_cp else True,
     )
     layout = _Layout(0, int(last_seg_start) if is_cp else 0,
-                     seq_chunk_counts if is_varlen else None)
+                     seq_chunk_counts if is_varlen else None, seq_num, total_chunks, chunk_ends)
     cached = _lookup_plan(_FWD_PLAN_CACHE, cache_key, layout)
     if cached is not None:
         return cached
@@ -1324,7 +1330,7 @@ def build_kda950_fwd_plan(
         cp_gen_record_indices=tuple(cp_gen_records),
         cp_halo_gen_index=cp_halo_gen_index,
     )
-    _FWD_PLAN_CACHE[cache_key] = (layout, plan, pb.layout_stages())
+    _FWD_PLAN_CACHE[cache_key] = (layout, plan, pb.layout_stages(), None)
     while len(_FWD_PLAN_CACHE) > _FWD_PLAN_CACHE_LIMIT:
         _FWD_PLAN_CACHE.popitem(last=False)
     return plan
@@ -1415,7 +1421,7 @@ class Kda950BwdPlan:
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
 
-_BWD_PLAN_CACHE: OrderedDict[tuple, tuple[_Layout, Kda950BwdPlan, tuple[_Stage, ...]]] = OrderedDict()
+_BWD_PLAN_CACHE: OrderedDict[tuple, tuple[_Layout, Kda950BwdPlan, tuple[_Stage, ...], _BackwardWorkspace | None]] = OrderedDict()
 _BWD_PLAN_CACHE_LIMIT = 128
 
 
@@ -1581,8 +1587,7 @@ def build_kda950_bwd_plan(
         int(num_cubes),
         int(num_heads),
         int(seq_len),
-        int(total_chunks),
-        int(seq_num),
+        None if is_varlen and chunk is None else (int(total_chunks), int(seq_num)),
         bool(is_varlen),
         float(scale),
         float(lower_bound),
@@ -1603,7 +1608,7 @@ def build_kda950_bwd_plan(
         short_suffix,
     )
     layout = _Layout(eff_first_seg_end if is_cp else 0, int(last_seg_start) if is_cp else 0,
-                     seq_chunk_counts if is_varlen and is_recompute else None)
+                     seq_chunk_counts if is_varlen and is_recompute else None, seq_num, total_chunks)
     cached = _lookup_plan(_BWD_PLAN_CACHE, cache_key, layout)
     if cached is not None:
         return cached
@@ -2055,6 +2060,7 @@ def build_kda950_bwd_plan(
         scale=scale, lower_bound=lower_bound, num_cores=num_cubes,
         output_token_major=True, qk_token_major=False, v_token_major=True, raw_token_major=True,
     )
+    pre_a6_bytes = ws_bytes
     ws_bytes = max(ws_bytes, a6_ws)
     gate_part_off, dt_bias_part_off = a6_stage12_offsets(num_cubes, total_chunks, num_heads)
     a6_rec = pack_subtask_record(
@@ -2110,7 +2116,9 @@ def build_kda950_bwd_plan(
             cp_gen_record_indices=tuple(cp_gen_records),
             cp_halo_gen_index=cp_halo_gen_index,
         )
-        _BWD_PLAN_CACHE[cache_key] = (layout, plan, pb.layout_stages())
+        _BWD_PLAN_CACHE[cache_key] = (
+            layout, plan, pb.layout_stages(), _BackwardWorkspace(num_heads, pre_a6_bytes, beta_stream[2] if beta_stream else 0),
+        )
         while len(_BWD_PLAN_CACHE) > _BWD_PLAN_CACHE_LIMIT:
             _BWD_PLAN_CACHE.popitem(last=False)
         return plan

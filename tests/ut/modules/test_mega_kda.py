@@ -1024,3 +1024,29 @@ def test_subtask_padding_matches_native_slot():
     assert tiling.pack_subtask_record(
         kind=3, flags=7, buf_indices=(1, 12), extra_u64=(1 << 45,), tiling_bytes=bytes([11, 0, 99]),
     ) == bytes(rec)
+
+
+@cpu_test
+@pytest.mark.parametrize("backward,recompute", [(False, False), (True, False), (True, True)])
+def test_document_count_changes_reuse_schedule_and_match_fresh_workspace(backward, recompute):
+    """Resize A3 windows, A6 partials and the beta Stream-K workspace, including A→B→A."""
+    args = dict(_shape(), is_varlen=True, low_rank_hidden=4096, o_proj_n_out=4096,
+                cp_size=8, cp_rank=2, has_in_prefix=True, has_out_suffix=True)
+    if backward:
+        build, key = plan.build_kda950_bwd_plan, "_BWD_PLAN_CACHE"
+        args.update(is_recompute=recompute, project_qkv=True, project_beta=True, input_width=4096,
+                    weight_grads=(True,) * 4, beta_stream=(bytes(64), 1, 4096))
+    else:
+        build, key = plan.build_kda950_fwd_plan, "_FWD_PLAN_CACHE"
+        args.update(output_save=True, qkv_width=4096, b_proj_width=4096,
+                    o_proj_blocks=kda._build_bf16_proj_blocks(8192))
+    cuts = (0, 2048, 8192)
+    with patch.object(plan, key, OrderedDict()) as cache:
+        for cu in (cuts, (0, 2049, 8192), (0, 1, 63, 67, 4095, 8192), (*range(4096), 8192), cuts):
+            counts = tuple((b - a + 63) // 64 for a, b in zip(cu, cu[1:]))
+            args.update(seq_num=len(counts), total_chunks=sum(counts), seq_chunk_counts=counts, last_seg_start=cu[-2])
+            args["first_seg_end" if backward else "local_cu"] = cu[1] if backward else cu
+            result = build(**args)
+            with patch.object(plan, key, OrderedDict()):
+                assert result == build(**args)
+        assert len(cache) == 1
