@@ -1021,8 +1021,10 @@ class MegaKda(_KdaRuntime):
             cv = tuple(core_arena[off:off + sz] for off, sz in core_slices)
 
         if need_grad:
-            o_core_t = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
-            o_rstd_t = torch.empty((seq_len, num_heads), dtype=torch.float32, device=device)
+            # Opaque scratch uses byte offsets from the plan. Flat allocations also
+            # reduce shape/stride metadata in the ACLNN TensorList executor key.
+            o_core_t = torch.empty(seq_len * proj_dim, dtype=q2d.dtype, device=device)
+            o_rstd_t = torch.empty(seq_len * num_heads, dtype=torch.float32, device=device)
         else:
             o_core_t = ocore_eph_c
             o_rstd_t = orstd_eph_c
@@ -1034,7 +1036,7 @@ class MegaKda(_KdaRuntime):
         if is_cp:
             pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
             if need_grad:
-                cp_conv_state_t = torch.empty((num_heads, 3, 3, 128), dtype=torch.bfloat16, device=device)
+                cp_conv_state_t = torch.empty(num_heads * 3 * 3 * 128, dtype=torch.bfloat16, device=device)
                 cp_conv_state_saved = cp_conv_state_t
             else:
                 cp_conv_state_t = cp_conv_eph_c
@@ -1043,7 +1045,7 @@ class MegaKda(_KdaRuntime):
             if not has_in_prefix:
                 cp_h0_t = dummies["pad512"]
             elif keep_cp_h0_for_bwd:
-                cp_h0_t = torch.empty((seq_num, num_heads, 128, 128), dtype=torch.float32, device=device)
+                cp_h0_t = torch.empty(seq_num * num_heads * 128 * 128, dtype=torch.float32, device=device)
                 cp_h0_saved = cp_h0_t
             else:
                 cp_h0_t = cp_h0_eph_c
@@ -1310,7 +1312,7 @@ class MegaKda(_KdaRuntime):
         o_proj_extra_bufs: list[torch.Tensor] = []
         d_w_o: torch.Tensor | None = None
         if fuse_o_proj:
-            d_out_norm_buf = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
+            d_out_norm_buf = torch.empty(seq_len * proj_dim, dtype=q2d.dtype, device=device)
             d_w_o = torch.empty_like(o_proj_weight, memory_format=torch.contiguous_format)
             o_proj_extra_bufs = [d_out_c, o_proj_weight.contiguous(), out_norm_t.contiguous(), d_w_o]
         else:
@@ -1332,9 +1334,9 @@ class MegaKda(_KdaRuntime):
             gate_grads = [torch.empty_like(w, memory_format=torch.contiguous_format) for w in gates[:4]]
             dx_f = torch.empty_like(x)
             # The second plane holds one branch's partial dX until the AIV add releases it.
-            dx_g = x.new_empty((2, *x.shape)) if projections and need_dx else torch.empty_like(x)
+            dx_g = x.new_empty(2 * x.numel()) if projections and need_dx else torch.empty_like(x)
             gate_bufs = [x, *(t.contiguous() for t in gates), *gate_grads, dx_f, dx_g,
-                         torch.empty_like(gates[4]), torch.empty_like(gates[5])]
+                         gates[4].new_empty(gates[4].numel()), gates[5].new_empty(gates[5].numel())]
 
         cp_extra_bufs: list[torch.Tensor] = []
         if is_cp:
