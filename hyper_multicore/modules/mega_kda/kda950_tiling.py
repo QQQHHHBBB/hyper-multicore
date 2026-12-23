@@ -1110,26 +1110,23 @@ def pack_cp_shmem_tiling(
         )
     )
 
-def apply_cann_tiles(records: bytes, device, cubes: int) -> bytes:
+def apply_cann_tiles(records: bytes, device, cubes: int, context: tuple) -> bytes:
     """Copy a plan and translate supported full-K BF16 tiles into Blaze flags."""
     from hyper_multicore.scheduler.config import TaskType
-    from hyper_multicore.tasks._cann_tiling import bf16_matmul_tile, compile_platform
+    from hyper_multicore.tasks._cann_tiling import bf16_matmul_tile
 
     flags = {(128, 128, 64): KDA950_BF16_GEMM_TILE_DW128,
              (256, 128, 64): KDA950_BF16_GEMM_TILE_M256_N128_K64,
              (128, 256, 64): KDA950_BF16_GEMM_TILE_M128_N256_K64}
     result = bytearray(records)
-    seen = {}
-    with compile_platform(device, cubes):
-        for offset in range(0, len(result), KDA950_SUBTASK_SLOT_BYTES):
-            rec = Kda950SubtaskRecordC.from_buffer(result, offset)
-            if rec.kind != int(TaskType.TASK_MATMUL) or rec.flags:
-                continue
-            tile = Bf16GemmTilingC.from_buffer_copy(rec.tiling_bytes)
-            if tile.outputBytes != 2:
-                continue
-            shape = (tile.m, tile.n, tile.k, ("NN", "NT", "TN")[tile.layout])
-            if shape not in seen:
-                seen[shape] = bf16_matmul_tile(*shape, cubes)
-            rec.flags = flags.get(seen[shape], 0)
+    for offset in range(0, len(result), KDA950_SUBTASK_SLOT_BYTES):
+        rec = Kda950SubtaskRecordC.from_buffer(result, offset)
+        if rec.kind != int(TaskType.TASK_MATMUL) or rec.flags:
+            continue
+        tile = Bf16GemmTilingC.from_buffer_copy(rec.tiling_bytes)
+        if tile.outputBytes != 2:
+            continue
+        shape = (tile.m, tile.n, tile.k, ("NN", "NT", "TN")[tile.layout])
+        native = bf16_matmul_tile(*shape, device, cubes, context)
+        rec.flags = flags.get(native, 0)
     return bytes(result)

@@ -169,9 +169,13 @@ def compile_platform(device, cubes):
             platform.set_current_compile_soc_info(*current)
 
 
-def bf16_matmul_tile(m, n, k, layout, cubes):
-    """Read a MatMulV3 basic output tile under an active compile_platform scope."""
-    return _full_k_tile(_bf16_tiling(m, n, k, layout), m, n, k, layout, cubes)
+@lru_cache(maxsize=256)
+def bf16_matmul_tile(m, n, k, layout, device, cubes, context):
+    """Cache only immutable tiles, including a rejected template, across layers."""
+    if context is None or context != tiling_cache_context():
+        raise RuntimeError("CANN tiling requires the current eager compile context")
+    with compile_platform(device, cubes):
+        return _full_k_tile(_bf16_tiling(m, n, k, layout), m, n, k, layout, cubes)
 
 
 def _bf16_tiling(m, n, k, layout):

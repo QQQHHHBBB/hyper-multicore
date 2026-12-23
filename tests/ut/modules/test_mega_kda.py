@@ -448,10 +448,26 @@ def test_native_tile_copy():
     from hyper_multicore.tasks import _cann_tiling
 
     result = plan.build_kda950_fwd_plan(**_shape(), low_rank_hidden=4096, output_save=True)
-    with patch.object(_cann_tiling, "compile_platform", return_value=nullcontext()), \
-         patch.object(_cann_tiling, "bf16_matmul_tile", return_value=(256, 128, 64)) as query:
-        data = tiling.apply_cann_tiles(result.subtask_bytes, "cpu", 32)
-    assert query.call_count == 2
+    context = ("opp", None, False, 0)
+    _cann_tiling.bf16_matmul_tile.cache_clear()
+    try:
+        with patch.object(_cann_tiling, "compile_platform", return_value=nullcontext()), \
+             patch.object(_cann_tiling, "tiling_cache_context", return_value=context) as live, \
+             patch.object(_cann_tiling, "_bf16_tiling", return_value={}) as query, \
+             patch.object(_cann_tiling, "_full_k_tile", return_value=(256, 128, 64)):
+            data = tiling.apply_cann_tiles(result.subtask_bytes, "cpu", 32, context)
+            assert tiling.apply_cann_tiles(result.subtask_bytes, "cpu", 32, context) == data
+            assert query.call_count == 2
+            for device, cubes in (("npu:1", 32), ("cpu", 16)):
+                tiling.apply_cann_tiles(result.subtask_bytes, device, cubes, context)
+            assert query.call_count == 6
+            live.return_value = ("opp", None, True, 2)
+            with pytest.raises(RuntimeError, match="current eager"):
+                tiling.apply_cann_tiles(result.subtask_bytes, "npu:2", 32, context)
+            tiling.apply_cann_tiles(result.subtask_bytes, "cpu", 32, live.return_value)
+            assert query.call_count == 8
+    finally:
+        _cann_tiling.bf16_matmul_tile.cache_clear()
     assert tiling.Kda950SubtaskRecordC.from_buffer_copy(data).flags == tiling.KDA950_BF16_GEMM_TILE_M256_N128_K64
     assert tiling.Kda950SubtaskRecordC.from_buffer_copy(result.subtask_bytes).flags == 0
 

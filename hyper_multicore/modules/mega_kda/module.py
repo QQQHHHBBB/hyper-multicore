@@ -454,7 +454,7 @@ class _KdaRuntime(nn.Module):
             # Never publish a newly compiled plan under a stale batch snapshot.
             if captured and context != self._tiling_context():
                 raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
-            records = apply_cann_tiles(plan.subtask_bytes, device, plan.num_cube_cores)
+            records = apply_cann_tiles(plan.subtask_bytes, device, plan.num_cube_cores, context)
             runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(replace(plan, subtask_bytes=records), device)
         elif arena is None:
             runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device)
