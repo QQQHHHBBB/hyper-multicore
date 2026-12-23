@@ -912,3 +912,32 @@ def test_queue_reuse_with_changing_cp_boundaries(share):
     assert len(layer._plan_device_cache) == 1
     assert len(arena.queues) == len(arena.records) == int(share)
     assert layer._get_launch_meta(fwd, [torch.empty(65)], device) is not meta
+
+
+@cpu_test
+@pytest.mark.parametrize("backward,recompute", [(False, False), (True, False), (True, True)])
+def test_layout_rebinding_matches_cold_plan(backward, recompute):
+    """Cross chunk boundaries and the short-halo threshold with multiple CP head batches."""
+    args = dict(_shape(), num_heads=64, cp_size=8, cp_rank=2, has_in_prefix=True,
+                has_out_suffix=True, is_varlen=True, seq_num=2, total_chunks=129)
+    cache_name = "_BWD_PLAN_CACHE" if backward else "_FWD_PLAN_CACHE"
+    build = plan.build_kda950_bwd_plan if backward else plan.build_kda950_fwd_plan
+    cache = OrderedDict()
+    with patch.object(plan, cache_name, cache):
+        for cut in (1930, 1941, 3101, 8188, 8189, 8191, 1930):
+            args.update(last_seg_start=cut, seq_chunk_counts=((cut + 63) // 64, (8192 - cut + 63) // 64))
+            if backward:
+                args.update(is_recompute=recompute, first_seg_end=cut)
+            else:
+                args.update(output_save=True)
+            result = build(**args)
+            assert build(**args) is result
+            with patch.object(plan, cache_name, OrderedDict()):
+                cold = build(**args)
+            assert result == cold
+            if cut == 1930:
+                initial = result
+            elif cut == 1941:
+                assert initial.cache_token is not result.cache_token
+                assert initial.subtask_bytes != result.subtask_bytes
+        assert len(cache) == (2 if backward else 1)

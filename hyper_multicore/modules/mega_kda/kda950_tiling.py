@@ -1110,6 +1110,33 @@ def pack_cp_shmem_tiling(
         )
     )
 
+def bind_sequence_tilings(records: bytes, first_end: int, last_start: int, cubes: int,
+                          counts: tuple[int, ...] | None, rebalance: bool) -> bytes:
+    """Rebind only layout fields that cannot change worker queues or workspace sizes."""
+    from hyper_multicore.scheduler.config import TaskType
+
+    result = bytearray(records)
+    for offset in range(0, len(result), KDA950_SUBTASK_SLOT_BYTES):
+        kind = Kda950SubtaskRecordC.from_buffer(result, offset).kind
+        pos = offset + Kda950SubtaskRecordC.tiling_bytes.offset
+        if kind == TaskType.TASK_KDA_FS_CP_CONV_HALO:
+            CpShmemTilingC.from_buffer(result, pos).boundaryEnd = last_start
+        elif kind == TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD:
+            halo = CpShmemTilingC.from_buffer(result, pos)
+            halo.boundaryEnd, halo.lastSegStart = first_end, last_start
+        elif kind == TaskType.TASK_KDA_FS_CP_TRANSITION:
+            CpPreProcessFwdTilingC.from_buffer(result, pos).bos = last_start
+        elif kind == TaskType.TASK_KDA_FS_CP_BWD_INIT:
+            CpPreProcessBwdTilingC.from_buffer(result, pos).eos = first_end
+        elif rebalance and kind == TaskType.TASK_KDA_FS_FWD_H:
+            # Only single-group A2 is rebound. Multi-group plans key on counts.
+            a2 = A2FwdHTilingC.from_buffer(result, pos)
+            bounds = _compute_a2_balanced_core_bounds(counts, a2.kNumHead, cubes)
+            a2.coreBoundCount = len(bounds)
+            a2.coreTaskBounds = type(a2.coreTaskBounds)(*bounds)
+    return bytes(result)
+
+
 def apply_cann_tiles(records: bytes, device, cubes: int, context: tuple) -> bytes:
     """Copy a plan and translate supported full-K BF16 tiles into Blaze flags."""
     from hyper_multicore.scheduler.config import TaskType
