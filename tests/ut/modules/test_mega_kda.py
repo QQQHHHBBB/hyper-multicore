@@ -906,7 +906,11 @@ def test_queue_reuse_with_changing_cp_boundaries(share):
             initial, meta = res, desc
         else:
             assert all(res[i] is initial[i] for i in (0, 2, 3))
-            assert res[1] is not initial[1] and desc is meta
+            assert (res[1] is initial[1]) == share and desc is meta
+            if share:
+                template = arena.records[fwd.runtime_bytes][1]
+                assert res[1].data_ptr() != template.data_ptr()
+                assert template.numpy().tobytes() == fwd.subtask_bytes
         if res[4] is not None:
             res[1].index_fill_(0, res[4], cut)
     assert len(layer._plan_device_cache) == 1
@@ -954,7 +958,8 @@ def test_chunk_index_cache_uses_counts_not_document_offsets():
             cu, ci, n, total, counts = arena.get_cu_ci_tensors((0, cut, 128), 64, dev)
             assert cu.tolist() == [0, cut, 128] and ci is first[1]
             assert (n, total, counts) == (2, 3, (1, 2))
-        assert upload.call_count == 64
+        assert upload.call_count == 63
+        assert first[1].data_ptr() - first[0].data_ptr() == 512
         changed = arena.get_cu_ci_tensors((0, 65, 128), 64, dev)
         assert changed[1].tolist() == [0, 0, 0, 1, 1, 0]
         assert changed[1] is not first[1]

@@ -238,16 +238,22 @@ class _ScratchArena:
             for i in range(seq_num)
         )
         with torch.inference_mode(False):
-            cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
             # Chunk indices contain (document, chunk-in-document), never token
             # offsets. A shifted boundary can therefore reuse the entire table.
             ci_t = self._chunk_indices.get(seq_chunk_counts)
             if ci_t is None:
                 ci_list = build_chunk_indices(local_cu, chunk_size)
-                ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
+                # One transfer for a new layout. Keep both pointer arguments
+                # independently 512-byte aligned, even with an odd document count.
+                start = align_up(len(local_cu), 512 // 8)
+                packed = [*local_cu, *([0] * (start - len(local_cu))), *ci_list]
+                data = _upload_metadata(torch.tensor(packed, dtype=torch.int64, device="cpu"), device)
+                cu_t, ci_t = data[:len(local_cu)], data[start:]
                 self._chunk_indices[seq_chunk_counts] = ci_t
                 if len(self._chunk_indices) > _BATCH_LIMIT:
                     self._chunk_indices.popitem(last=False)
+            else:
+                cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
             self._chunk_indices.move_to_end(seq_chunk_counts)
         val = (cu_t, ci_t, seq_num, ci_t.numel() // 2, seq_chunk_counts)
         self._cu_ci_cache[key] = val
@@ -519,7 +525,13 @@ class _KdaRuntime(nn.Module):
             else:
                 records, indices = arena.get_records(plan, device, context, binding)
                 # CP generation updates and the writable ABI require layer-private copies.
-                tasks = records.clone()
+                # Ordered submission and stream affinity put the last reader
+                # before this copy. Never patch the shared template in place.
+                if slot is not None and slot.resources[1].shape == records.shape:
+                    tasks = slot.resources[1]
+                    tasks.copy_(records)
+                else:
+                    tasks = records.clone()
             if slot is None:
                 runtime = arena.get_queue(plan, device).clone() if arena else _upload_queue(plan, device)
                 # All launch paths reset the counters on the bound stream before submission.
