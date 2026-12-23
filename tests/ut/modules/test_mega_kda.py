@@ -813,7 +813,7 @@ def test_unaligned_beta_dw_only_uses_native_reduction():
         layer = kda.MegaKda(num_heads=2, device="cpu")
         y = layer(q, q, q, q, None, q, hidden_states=x, b_proj_weight=wb)
         y.sum().backward()
-        assert lookup.call_count == 2 and launch.call_count == 2
+        assert lookup.call_count == 3 and launch.call_count == 2
         assert stream.call_count == 1 and stream.call_args.args[:4] == (65, 2, 384, "NT")
         assert mm.call_count == 1 and mm.call_args.args[0].shape == (2, 65)
         assert x.grad.shape == x.shape and wb.grad.shape == wb.shape
@@ -836,16 +836,23 @@ def test_automatic_projection_tiling(mode):
          patch.object(kda, "mega_kda_950_op"):
         layers[0](*args, cu_seqlens=meta).sum().backward()
         lookup.assert_not_called()
+        meta = layers[0].prepare_sequence_metadata((0, 31, 64), 64)
         for layer in layers:
             layer(*args, cu_seqlens=meta, o_proj_weight=wo).sum().backward()
         assert tile.call_count == 2
         a, b = [list(layer._plan_device_cache.values())[-1] for layer in layers]
         assert all(a[i].data_ptr() != b[i].data_ptr() for i in range(4))
+        lookup.reset_mock()
+        layer(*args, cu_seqlens=meta, o_proj_weight=wo).sum().backward()
+        lookup.assert_not_called()
         lookup.return_value = ("b",)
+        with pytest.raises(RuntimeError, match="tiling context changed"):
+            layer(*args, cu_seqlens=meta, o_proj_weight=wo[:128])
+        meta = layer.prepare_sequence_metadata((0, 31, 64), 64)
         layer(*args, cu_seqlens=meta, o_proj_weight=wo).sum().backward()
         assert tile.call_count == 4
         lookup.return_value = None
-        layer(*args, cu_seqlens=meta, o_proj_weight=wo).sum().backward()
+        layer(*args, cu_seqlens=(0, 31, 64), o_proj_weight=wo).sum().backward()
         assert tile.call_count == 4
 
 

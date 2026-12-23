@@ -164,6 +164,8 @@ def _upload_plan(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     records = plan.subtask_bytes
     if context is not None:
+        if context != _projection_context(device):
+            raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
         records = apply_cann_tiles(records, device, plan.num_cube_cores, context)
     runtime_u8 = _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
     # CP generations are patched in-place on NPU with index_fill_.
@@ -273,10 +275,13 @@ class _SequenceMetadata:
     spans: tuple[tuple[int, int], ...] | None
     prefix_history: int
     global_cu: tuple[int, ...] | None
+    tiling_context: tuple | None
 
 
 @lru_cache(maxsize=64)
-def _sequence_geometry(cu: tuple[int, ...] | None, seq_len: int, cp_size: int, rank: int) -> _SequenceMetadata:
+def _sequence_geometry(
+    cu: tuple[int, ...] | None, seq_len: int, cp_size: int, rank: int, context: tuple | None,
+) -> _SequenceMetadata:
     """Reuse validated boundaries by value, never by the address of a mutable tensor."""
     local, incoming, outgoing, zero = slice_cp_snapshot(cu, seq_local=seq_len, cp_size=cp_size, cp_rank=rank)
     history = 0
@@ -284,7 +289,7 @@ def _sequence_geometry(cu: tuple[int, ...] | None, seq_len: int, cp_size: int, r
         boundary = rank * seq_len
         history = boundary - cu[bisect_left(cu, boundary) - 1]
     spans = state_document_spans(cu, seq_len, rank) if cp_size > 1 else None
-    return _SequenceMetadata(seq_len, cp_size, rank, local, incoming, outgoing, zero, spans, history, cu)
+    return _SequenceMetadata(seq_len, cp_size, rank, local, incoming, outgoing, zero, spans, history, cu, context)
 
 
 def _projection_context(device: torch.device):
@@ -674,9 +679,12 @@ class MegaKda(_KdaRuntime):
     def prepare_sequence_metadata(
         self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int,
     ) -> _SequenceMetadata:
-        """Read device boundaries once per batch and reuse the snapshot across layers."""
+        """Snapshot boundaries and eager compile settings for one batch through backward.
+
+        Prepare again when boundaries, OPP paths or deterministic settings change.
+        """
         cu = self._normalize_cu_seqlens(cu_seqlens, seq_len)
-        return _sequence_geometry(cu, seq_len, self.cp_size, self.cp_rank)
+        return _sequence_geometry(cu, seq_len, self.cp_size, self.cp_rank, _projection_context(self.A_log.device))
 
     def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params, gates, qkv_weights, b_weight) -> None:
         """Check typed slots before the bridge erases shapes and dtypes."""
@@ -839,7 +847,7 @@ class MegaKda(_KdaRuntime):
 
         fold_beta = int(self.beta_mode == "channel")
         has_projection = qkv_weights or b_proj_weight is not None or gate_weights or g_proj_k_in or o_proj_n_out
-        context = _projection_context(device) if has_projection else None
+        context = sequence.tiling_context if has_projection else None
         plan = build_kda950_fwd_plan(
             beta_stream=self._beta_stream_k(b_proj_weight, seq_len, num_cubes, context),
             conv_history=min(sequence.prefix_history, 3) if history is not None else None,
@@ -1111,7 +1119,7 @@ class MegaKda(_KdaRuntime):
 
         fold_beta = int(self.beta_mode == "channel")
         projections = (*qkv_weights, b_proj_weight) if b_proj_weight is not None else qkv_weights
-        context = _projection_context(device) if projections or gates or fuse_g_proj or fuse_o_proj else None
+        context = sequence.tiling_context if projections or gates or fuse_g_proj or fuse_o_proj else None
         # The embedded Stream-K copy path requires aligned K slices.
         # Preserve the native reduction for dW on an unaligned token tail.
         native_dw = (b_proj_weight is not None and weight_grads[-1] and context is not None
@@ -1431,7 +1439,11 @@ class MegaKda(_KdaRuntime):
                 raise ValueError("Prepared sequence metadata does not match local length, CP size or rank")
             cu_seqlens = sequence.global_cu
         elif initial_state is None:
-            sequence = self.prepare_sequence_metadata(cu_seqlens, seq_len)
+            cu = self._normalize_cu_seqlens(cu_seqlens, seq_len)
+            projected = (qkv_proj_weights or gate_weights or b_proj_weight is not None
+                         or g_proj_weight is not None or o_proj_weight is not None)
+            context = _projection_context(q.device) if projected else None
+            sequence = _sequence_geometry(cu, seq_len, self.cp_size, self.cp_rank, context)
         if initial_state is not None:
             bounds = self._normalize_cu_seqlens(cu_seqlens, seq_len, allow_empty=True)
             history, live_cu = self._conv_history(initial_state, bounds or (0, seq_len * self.cp_size), q2d)
