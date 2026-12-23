@@ -579,10 +579,13 @@ def test_beta_projection_contract(channel):
 
 
 @cpu_test
-@pytest.mark.parametrize("width,groups", [(3840, 1), (4096, 3), (5120, 3)])
-def test_packed_output_weight_groups(width, groups):
-    """Every output tile has one owner. The last two groups precede the F gradients."""
-    args = dict(_shape(), cp_size=8, cp_rank=1, is_recompute=True, is_varlen=True, seq_chunk_counts=(128,),
+@pytest.mark.parametrize("width,groups", [(3840, 1), (4096, 4), (5120, 2)])
+@pytest.mark.parametrize("recompute", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+def test_cp_output_weight_groups(width, groups, recompute, packed):
+    """Every output tile has one owner. All remaining groups precede the F gradients."""
+    args = dict(_shape(), cp_size=8, cp_rank=1, is_recompute=recompute, is_varlen=packed,
+                seq_chunk_counts=(128,) if packed else None,
                 has_in_prefix=True, has_out_suffix=True, low_rank_hidden=4096, o_proj_n_out=width,
                 input_width=4096, project_qkv=True, weight_grads=(True,) * 3)
     with patch.object(plan, "_BWD_PLAN_CACHE", OrderedDict()):
@@ -590,8 +593,7 @@ def test_packed_output_weight_groups(width, groups):
     gemms = [s for s in stages if s.task == plan.TaskType.TASK_MATMUL]
     windows = [s for s in gemms if _record(result, s).buf_idx[2] == result.o_proj_slots[-1]]
     assert len(windows) == groups and windows[0] == gemms[1]
-    if groups == 3:
-        assert windows[1:] == gemms[6:8]
+    assert windows[1:] == gemms[6:5 + groups]
     tiles = []
     for w in windows:
         assert w.count == 32 and w.logical_count == groups * 32
@@ -604,7 +606,8 @@ def test_packed_output_weight_groups(width, groups):
 
 @cpu_test
 @pytest.mark.parametrize("rows", [1024, 2048, 3072, 4096, 8192, 16384, 32768])
-def test_cp_projection_schedule_is_rank_independent(rows):
+@pytest.mark.parametrize("recompute", [False, True])
+def test_cp_projection_schedule_is_rank_independent(rows, recompute):
     """Only the required state transfers and boundary repairs depend on the local document cuts."""
     schedules = []
     for rank, cut in enumerate((rows, rows, rows // 4, rows // 2, rows - 3, rows, rows // 8, rows)):
@@ -612,7 +615,7 @@ def test_cp_projection_schedule_is_rank_independent(rows):
         args = dict(_shape(), seq_len=rows, is_varlen=True, seq_num=len(counts), seq_chunk_counts=counts,
                     total_chunks=sum(counts), cp_size=8, cp_rank=rank, has_in_prefix=rank > 0,
                     has_out_suffix=rank < 7, first_seg_end=cut, last_seg_start=cut % rows,
-                    low_rank_hidden=4096, is_recompute=True, o_proj_n_out=4096, project_qkv=True,
+                    low_rank_hidden=4096, is_recompute=recompute, o_proj_n_out=4096, project_qkv=True,
                     project_beta=True, input_width=4096, weight_grads=(True,) * 4)
         with patch.object(plan, "_BWD_PLAN_CACHE", OrderedDict()):
             result, stages, _ = _schedule(plan.build_kda950_bwd_plan, **args)
@@ -621,7 +624,7 @@ def test_cp_projection_schedule_is_rank_independent(rows):
                           for s in projections])
         assert _record(result, projections[1]).buf_idx[2] == result.o_proj_slots[-1]
         assert [i for i, s in enumerate(projections)
-                if _record(result, s).buf_idx[2] == result.o_proj_slots[-1]] == [1, 6, 7]
+                if _record(result, s).buf_idx[2] == result.o_proj_slots[-1]] == [1, 6, 7, 8]
     assert all(schedule == schedules[0] for schedule in schedules)
 
 

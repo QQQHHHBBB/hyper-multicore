@@ -1615,14 +1615,18 @@ def build_kda950_bwd_plan(
     if low_rank_hidden:
         est_tasks += 8 * num_cubes
     # Divide independent output tiles, never the reduction axis. All groups use the same physical Cubes.
-    split_dwo = (project_qkv and is_recompute and fuse_o_proj and o_proj_n_out % 256 == 0
-                 and proj_dim % 256 == 0 and (o_proj_n_out // 256 * (proj_dim // 256)) % (2 * num_cubes) == 0)
-    wide_cp = is_cp and split_dwo and min(o_proj_n_out, proj_dim) >= 4096
-    early_conv = wide_cp and low_rank_hidden > 0
-    # On packed sequences, leave two groups to cover ConvGrad before
-    # the narrow F gradients. Eight output waves map to three, three and two.
-    cover_conv_grad = early_conv and is_varlen and not fold_beta
-    dwo_groups = 3 if cover_conv_grad else (2 if split_dwo else 1)
+    tiles = (o_proj_n_out // 256) * (proj_dim // 256)
+    aligned = (project_qkv and fuse_o_proj and o_proj_n_out % 256 == 0
+               and proj_dim % 256 == 0 and tiles % (2 * num_cubes) == 0)
+    wide_cp = is_cp and aligned and min(o_proj_n_out, proj_dim) >= 4096
+    early_conv = is_recompute and wide_cp and low_rank_hidden > 0
+    # Leave one complete group alongside NormGrad. Independent output tiles
+    # cover ConvGrad before the bandwidth-sensitive F gradients in either mode.
+    cover_conv_grad = wide_cp and low_rank_hidden > 0 and not fold_beta
+    split_dwo = aligned and (is_recompute or cover_conv_grad)
+    dwo_groups = 2 if split_dwo else 1
+    if cover_conv_grad and tiles % (4 * num_cubes) == 0:
+        dwo_groups = 4
     est_tasks += (dwo_groups - 1) * num_cubes
     est_tasks += num_vecs if beta_stream else 0
     est_tasks += projections * (2 * num_cubes + num_vecs) + num_vecs
@@ -2454,8 +2458,8 @@ def build_kda950_bwd_plan(
         if not is_recompute and not is_cp:
             gate_backward(1, BWD_BUF_DG_NORM_OUT, ev_a6)
         if cover_conv_grad:
-            output_weight_group(1)
-            output_weight_group(2)
+            for group in range(1, dwo_groups):
+                output_weight_group(group)
         gate_backward(0, BWD_BUF_DG_OUT, ev_a6)
 
     # Wave B4 (AIC, concurrent with AIV tail): optional fused pure-BF16 G Proj backward (dX_g + dW_g)
