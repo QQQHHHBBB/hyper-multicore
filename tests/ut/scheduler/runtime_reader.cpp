@@ -127,6 +127,10 @@ extern "C" void read_task(uint8_t *image, uint32_t index, Runtime::TaskDesc *res
   Runtime::getTaskDesc(image, result, index);
 }
 
+extern "C" void read_task_without_tensors(uint8_t *image, uint32_t index, Runtime::TaskDesc *result) {
+  Runtime::getTaskDesc<true>(image, result, index);
+}
+
 extern "C" uint64_t vector_task_indexs_end(uint8_t *image) {
   return Runtime::getVectorTaskIndexsEnd(image);
 }

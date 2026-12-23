@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from dataclasses import dataclass
 from functools import lru_cache, wraps
 import math
 import operator
@@ -18,14 +19,16 @@ import torch.nn as nn
 
 from hyper_multicore.torch.ops import mega_kda_950 as mega_kda_950_op
 
-from .cp_shmem import FsCpShmemPool, slice_global_cu_seqlens, state_document_spans
+from .cp_shmem import FsCpShmemPool, slice_cp_snapshot, state_document_spans
 from .kda950_tiling import (
     CP_SHMEM_GEN_RECORD_OFFSET,
     KDA950_SUBTASK_SLOT_BYTES,
+    apply_cann_tiles,
     build_chunk_indices,
     pack_launch_descriptor,
 )
 from .plan_950 import (
+    BINDING_LIMIT,
     Bf16ProjBlockSpec,
     Kda950BwdPlan,
     Kda950FwdPlan,
@@ -70,8 +73,13 @@ def _upload_metadata(host: torch.Tensor, device: torch.device) -> torch.Tensor:
     return host.to(device=device, non_blocking=True)
 
 
-def _build_bf16_proj_blocks(seq_len: int, block_rows: int = 1024) -> tuple[Bf16ProjBlockSpec, ...]:
+@lru_cache(maxsize=64)
+def _build_bf16_proj_blocks(seq_len: int, block_rows: int | None = None) -> tuple[Bf16ProjBlockSpec, ...]:
     """Partition token dimension into contiguous blocks for pipelined GatedRMSNorm -> BF16 OutProj."""
+    if block_rows is None:
+        # Overlap the first Norm with the remaining A3 work and the second
+        # Norm with the first projection. Avoid a small trailing GEMM.
+        block_rows = seq_len if seq_len < 2048 else align_up((seq_len + 1) // 2, 512)
     step = max(256, int(block_rows))
     specs: list[Bf16ProjBlockSpec] = []
     row = 0
@@ -152,21 +160,38 @@ def _slice_bwd_scratch_specs(
     return tuple(slices), off
 
 
-def _upload_plan(
-    plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    runtime_u8 = _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
-    # CP generations are patched in-place on NPU with index_fill_.
-    subtasks_i32 = _upload_metadata(torch.frombuffer(bytearray(plan.subtask_bytes), dtype=torch.int32), device)
-    gen_idx_t: torch.Tensor | None = None
-    if plan.cp_gen_record_indices:
-        stride_i32 = KDA950_SUBTASK_SLOT_BYTES // 4
-        off_i32 = CP_SHMEM_GEN_RECORD_OFFSET // 4
-        indices = [idx * stride_i32 + off_i32 for idx in plan.cp_gen_record_indices]
-        gen_idx_t = _upload_metadata(torch.tensor(indices, dtype=torch.int64, device="cpu"), device)
-    return runtime_u8, subtasks_i32, gen_idx_t
+_QUEUE_LIMIT = 16
+_BATCH_LIMIT = 8
+_Resources = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]
 
 
+@dataclass
+class _QueueSlot:
+    binding: tuple[object, tuple | None]
+    resources: _Resources
+
+
+def _upload_queue(plan, device):
+    return _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
+
+
+def _upload_records(
+    plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context,
+) -> torch.Tensor:
+    records = plan.subtask_bytes
+    if context is not None:
+        records = apply_cann_tiles(records, device, plan.num_cube_cores, context, plan.tile_requests)
+    return _upload_metadata(torch.frombuffer(bytearray(records), dtype=torch.int32), device)
+
+
+def _generation_indices(slots, device):
+    if not slots:
+        return None
+    indices = [(idx * KDA950_SUBTASK_SLOT_BYTES + CP_SHMEM_GEN_RECORD_OFFSET) // 4 for idx in slots]
+    return _upload_metadata(torch.tensor(indices, dtype=torch.int64, device="cpu"), device)
+
+
+# Persistent storage must remain writable when inference warmup is followed by training.
 class _ScratchArena:
     """Stream-local scratch and read-only metadata, independent of saved tensors and outputs."""
 
@@ -179,14 +204,18 @@ class _ScratchArena:
         self._cu_ci_cache: OrderedDict[
             tuple[tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]
         ] = OrderedDict()
-        self.templates: OrderedDict[object, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self._chunk_indices: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
+        self.queues: OrderedDict[bytes, torch.Tensor] = OrderedDict()
+        self.records: OrderedDict[tuple, torch.Tensor] = OrderedDict()
+        self.indices: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
         self.launch_meta: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
 
     def reserve(self, size: int, device: torch.device) -> torch.Tensor:
         if self.buffer is None or self.buffer.numel() < size:
             self.views.clear()
             self.buffer = None
-            self.buffer = torch.empty(size, device=device, dtype=torch.uint8)
+            with torch.inference_mode(False):
+                self.buffer = torch.empty(size, device=device, dtype=torch.uint8)
         return self.buffer
 
     def remember(self, key: tuple[Any, ...], views: Any) -> None:
@@ -203,33 +232,63 @@ class _ScratchArena:
             self._cu_ci_cache.move_to_end(key)
             return cached
         seq_num = len(local_cu) - 1
-        ci_list = build_chunk_indices(local_cu, chunk_size)
-        total_chunks = len(ci_list) // 2
         seq_chunk_counts = tuple(
             (local_cu[i + 1] - local_cu[i] + chunk_size - 1) // chunk_size
             for i in range(seq_num)
         )
-        cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
-        ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
-        val = (cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts)
+        with torch.inference_mode(False):
+            # Chunk indices contain (document, chunk-in-document), never token
+            # offsets. A shifted boundary can therefore reuse the entire table.
+            ci_t = self._chunk_indices.get(seq_chunk_counts)
+            if ci_t is None:
+                ci_list = build_chunk_indices(local_cu, chunk_size)
+                # One transfer for a new layout. Keep both pointer arguments
+                # independently 512-byte aligned, even with an odd document count.
+                start = align_up(len(local_cu), 512 // 8)
+                packed = [*local_cu, *([0] * (start - len(local_cu))), *ci_list]
+                data = _upload_metadata(torch.tensor(packed, dtype=torch.int64, device="cpu"), device)
+                cu_t, ci_t = data[:len(local_cu)], data[start:]
+                self._chunk_indices[seq_chunk_counts] = ci_t
+                if len(self._chunk_indices) > _BATCH_LIMIT:
+                    self._chunk_indices.popitem(last=False)
+            else:
+                cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
+            self._chunk_indices.move_to_end(seq_chunk_counts)
+        val = (cu_t, ci_t, seq_num, ci_t.numel() // 2, seq_chunk_counts)
         self._cu_ci_cache[key] = val
-        while len(self._cu_ci_cache) > 64:
+        # Carry the current batch across layers and a few outstanding microbatches.
+        while len(self._cu_ci_cache) > _BATCH_LIMIT:
             self._cu_ci_cache.popitem(last=False)
         return val
 
-    def get_template(
-        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = plan.cache_token
-        cached = self.templates.get(key)
-        if cached is not None:
-            self.templates.move_to_end(key)
-            return cached
-        template = _upload_plan(plan, device)
-        self.templates[key] = template
-        if len(self.templates) > 128:
-            self.templates.popitem(last=False)
-        return template
+    def get_queue(self, plan, device):
+        key = plan.runtime_bytes
+        if key not in self.queues:
+            self.queues[key] = _upload_queue(plan, device)
+            if len(self.queues) > _QUEUE_LIMIT:
+                self.queues.popitem(last=False)
+        self.queues.move_to_end(key)
+        return self.queues[key]
+
+    def get_records(self, plan, device, context, binding):
+        # Keep the small, immutable record tables separate from large runtime
+        # images. The binding includes the plan token and eager tiling context.
+        records = self.records.get(binding)
+        if records is None:
+            records = _upload_records(plan, device, context)
+            self.records[binding] = records
+            if len(self.records) > BINDING_LIMIT:
+                self.records.popitem(last=False)
+        self.records.move_to_end(binding)
+        slots = plan.cp_gen_record_indices
+        if not slots:
+            return records, None
+        if slots not in self.indices:
+            self.indices[slots] = _generation_indices(slots, device)
+            if len(self.indices) > _QUEUE_LIMIT:
+                self.indices.popitem(last=False)
+        self.indices.move_to_end(slots)
+        return records, self.indices[slots]
 
 
 _SHARED_ARENAS: WeakValueDictionary[tuple[torch.device, int], _ScratchArena] = WeakValueDictionary()
@@ -247,6 +306,45 @@ def _ordered_submission(function):
         with _submission_lock(first.device):
             return function(self, first, *args, **kwargs)
     return submit
+
+
+@dataclass(frozen=True)
+class _SequenceMetadata:
+    """Immutable CP geometry for one batch. Device tensors remain stream-local."""
+
+    seq_len: int
+    cp_size: int
+    cp_rank: int
+    local_cu: tuple[int, ...] | None
+    has_in_prefix: bool
+    has_out_suffix: bool
+    zero_trans: bool
+    spans: tuple[tuple[int, int], ...] | None
+    prefix_history: int
+    global_cu: tuple[int, ...] | None
+    tiling_context: tuple | None
+
+
+@lru_cache(maxsize=64)
+def _sequence_geometry(
+    cu: tuple[int, ...] | None, seq_len: int, cp_size: int, rank: int, context: tuple | None,
+) -> _SequenceMetadata:
+    """Reuse validated boundaries by value, never by the address of a mutable tensor."""
+    local, incoming, outgoing, zero = slice_cp_snapshot(cu, seq_local=seq_len, cp_size=cp_size, cp_rank=rank)
+    history = 0
+    if incoming and cu is not None:
+        boundary = rank * seq_len
+        history = boundary - cu[bisect_left(cu, boundary) - 1]
+    spans = state_document_spans(cu, seq_len, rank) if cp_size > 1 else None
+    return _SequenceMetadata(seq_len, cp_size, rank, local, incoming, outgoing, zero, spans, history, cu, context)
+
+
+def _projection_context(device: torch.device):
+    """Only NPU projection plans need a live eager tiling key."""
+    if device.type != "npu":
+        return None
+    from hyper_multicore.tasks._cann_tiling import tiling_cache_context
+    return tiling_cache_context()
 
 
 class _MegaKda950AutogradFn(torch.autograd.Function):
@@ -269,9 +367,13 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
         g_proj_weight: torch.Tensor | None,
         o_proj_weight: torch.Tensor | None,
         module: "MegaKda",
-        cu_seqlens_tuple: tuple[int, ...] | None,
+        sequence: _SequenceMetadata,
         save_mode_int: int,
-        proj_block_rows: int,
+        proj_block_rows: int | None,
+        wq: torch.Tensor | None,
+        wk: torch.Tensor | None,
+        wv: torch.Tensor | None,
+        wb: torch.Tensor | None,
         history: torch.Tensor | None,
         *gate_weights: torch.Tensor,
     ) -> torch.Tensor:
@@ -280,7 +382,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             module._execute_fwd_950(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
                 w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
-                cu_seqlens_tuple=cu_seqlens_tuple,
+                sequence=sequence,
                 save_mode_int=save_mode_int,
                 hidden_states2d=hidden_states2d,
                 g_proj_weight=g_proj_weight,
@@ -288,11 +390,13 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
                 proj_block_rows=proj_block_rows,
                 need_grad=True,
                 history=history,
+                b_proj_weight=wb,
                 gate_weights=gate_weights,
+                qkv_weights=(wq, wk, wv) if wq is not None else (),
             )
         )
         ctx.module = module
-        ctx.cu_seqlens_tuple = cu_seqlens_tuple
+        ctx.sequence = sequence
         ctx.save_mode_int = save_mode_int
         ctx.has_o_proj = (o_proj_weight is not None)
         # Store only the arena through autograd so checkpoint/offload hooks can release its storage.
@@ -301,7 +405,7 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             o_core_t, o_rstd_t, saved_core_arena,
             hidden_states2d, g_proj_weight, o_proj_weight, out_norm_t,
-            cp_conv_state_saved, cp_h0_saved, history, *gate_weights, *mids,
+            cp_conv_state_saved, cp_h0_saved, wq, wk, wv, wb, history, *gate_weights, *mids,
         )
         return out
 
@@ -312,26 +416,30 @@ class _MegaKda950AutogradFn(torch.autograd.Function):
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             o_core_t, o_rstd_t, saved_core_arena,
             hidden_states2d, g_proj_weight, o_proj_weight, out_norm_t,
-            cp_conv_state_saved, cp_h0_saved, history, *gates,
+            cp_conv_state_saved, cp_h0_saved, wq, wk, wv, wb, history, *gates,
         ) = ctx.saved_tensors
         grads = ctx.module._execute_bwd_950(
             d_out,
             q2d, k2d, v2d, g2d, beta2d, g_out_saved,
             w_conv_q, w_conv_k, w_conv_v, a_log, dt_bias, o_norm_weight,
             o_core_t, o_rstd_t, saved_core_arena,
-            cu_seqlens_tuple=ctx.cu_seqlens_tuple,
+            sequence=ctx.sequence,
             save_mode_int=ctx.save_mode_int,
             hidden_states2d=hidden_states2d,
             g_proj_weight=g_proj_weight,
             history=history,
             gates=gates,
+            qkv_weights=(wq, wk, wv) if wq is not None else (),
+            b_proj_weight=wb,
+            need_dx=ctx.needs_input_grad[12],
+            weight_grads=tuple(need for w, need in zip((wq, wk, wv, wb), ctx.needs_input_grad[19:23]) if w is not None),
             o_proj_weight=o_proj_weight if ctx.has_o_proj else None,
             out_norm_t=out_norm_t if ctx.has_o_proj else None,
             cp_conv_state_saved=cp_conv_state_saved,
             cp_h0_saved=cp_h0_saved,
         )
-        # The history gradient and optional gate gradients follow four non-tensor arguments.
         return (*grads[:15], None, None, None, None, *grads[15:])
+
 
 
 class _KdaRuntime(nn.Module):
@@ -342,7 +450,7 @@ class _KdaRuntime(nn.Module):
         self.share_pool = True
         self._num_cube_cores_override = None
         self._dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
-        self._plan_device_cache: OrderedDict[tuple[object, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self._plan_device_cache: OrderedDict[tuple[torch.device, bytes, int], _QueueSlot] = OrderedDict()
         self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._arenas: dict[torch.device, _ScratchArena] = {}
 
@@ -368,11 +476,12 @@ class _KdaRuntime(nn.Module):
     def _get_dummies(self, device: torch.device) -> dict[str, torch.Tensor]:
         d = self._dummy_cache.get(device)
         if d is None:
-            d = {
-                "cu": torch.zeros((2,), dtype=torch.int64, device=device),
-                "ci": torch.zeros((2,), dtype=torch.int64, device=device),
-                "pad512": torch.zeros((512,), dtype=torch.uint8, device=device),
-            }
+            with torch.inference_mode(False):
+                d = {
+                    "cu": torch.zeros((2,), dtype=torch.int64, device=device),
+                    "ci": torch.zeros((2,), dtype=torch.int64, device=device),
+                    "pad512": torch.zeros((512,), dtype=torch.uint8, device=device),
+                }
             self._dummy_cache[device] = d
         return d
 
@@ -382,33 +491,62 @@ class _KdaRuntime(nn.Module):
         length = tokens * heads
         ones = cache.get("unit_beta")
         if ones is None or ones.numel() < length:
-            ones = torch.ones(length, dtype=torch.bfloat16, device=device)
+            with torch.inference_mode(False):
+                ones = torch.ones(length, dtype=torch.bfloat16, device=device)
             cache["unit_beta"] = ones
         return ones[:length].view(tokens, heads)
 
+    def _beta_stream_k(self, weight, rows, cubes, context, *, backward=False):
+        if weight is None or context is None or self.beta_mode != "scalar":
+            return None
+        from hyper_multicore.tasks._cann_tiling import bf16_stream_k
+        heads, width = weight.shape
+        shape = (heads, width, rows, "TN") if backward else (rows, heads, width, "NT")
+        return bf16_stream_k(*shape, weight.device, cubes, context)
+
     def _get_plan_device_resources(
-        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = (plan.cache_token, device)
-        cached = self._plan_device_cache.get(key)
-        if cached is not None:
+        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context=None,
+    ) -> _Resources:
+        # A prepared snapshot can outlive a deterministic-mode change. Check
+        # before both cache hits and misses, including another layer's template.
+        if context is not None and context != _projection_context(device):
+            raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
+        # Serialized queues include all event dependencies and worker assignments.
+        # bytes equality also protects against collisions after CPU schedule eviction.
+        key = (device, plan.runtime_bytes, plan.event_capacity)
+        binding = (plan.cache_token, context)
+        slot = self._plan_device_cache.get(key)
+        if slot is not None:
             self._plan_device_cache.move_to_end(key)
-            return cached
+            if slot.binding == binding:
+                return slot.resources
         arena = self._arenas.get(device) if self.share_pool else None
-        if arena is None:
-            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device)
-        else:
-            runtime, subtasks, gen_idx_t = arena.get_template(plan, device)
-            # The native ABI marks runtime and task buffers writable. Never submit the
-            # shared originals, even when a plan has no CP generation fields.
-            runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
-        events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
-        diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
-        val = (runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t)
-        self._plan_device_cache[key] = val
-        while len(self._plan_device_cache) > 128:
+        with torch.inference_mode(False):
+            if arena is None:
+                tasks = _upload_records(plan, device, context)
+                indices = _generation_indices(plan.cp_gen_record_indices, device)
+            else:
+                records, indices = arena.get_records(plan, device, context, binding)
+                # CP generation updates and the writable ABI require layer-private copies.
+                # Ordered submission and stream affinity put the last reader
+                # before this copy. Never patch the shared template in place.
+                if slot is not None and slot.resources[1].shape == records.shape:
+                    tasks = slot.resources[1]
+                    tasks.copy_(records)
+                else:
+                    tasks = records.clone()
+            if slot is None:
+                runtime = arena.get_queue(plan, device).clone() if arena else _upload_queue(plan, device)
+                # All launch paths reset the counters on the bound stream before submission.
+                events = torch.empty(plan.event_capacity * 4, dtype=torch.uint8, device=device)
+                diag = torch.zeros(256, dtype=torch.uint8, device=device)
+            else:
+                runtime, _, events, diag, _ = slot.resources
+        resources = (runtime, tasks, events, diag, indices)
+        self._plan_device_cache[key] = _QueueSlot(binding, resources)
+        if len(self._plan_device_cache) > _QUEUE_LIMIT:
             self._plan_device_cache.popitem(last=False)
-        return val
+        return resources
 
     def _get_launch_meta(
         self,
@@ -419,7 +557,7 @@ class _KdaRuntime(nn.Module):
         arena = self._arenas.get(device) if self.share_pool else None
         cache = arena.launch_meta if arena is not None else self._launch_meta_cache
         buf_bytes = tuple(t.nbytes for t in buffers)
-        key = (plan.cache_token, device, buf_bytes)
+        key = (device, len(plan.runtime_bytes), plan.event_capacity, plan.num_cube_cores, buf_bytes)
         cached = cache.get(key)
         if cached is not None:
             cache.move_to_end(key)
@@ -431,7 +569,8 @@ class _KdaRuntime(nn.Module):
             cube_count=plan.num_cube_cores,
             workspace_bytes=0,
         )
-        t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
+        with torch.inference_mode(False):
+            t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
         cache[key] = t
         while len(cache) > 128:
             cache.popitem(last=False)
@@ -448,10 +587,10 @@ class MegaKda(_KdaRuntime):
     By default backward sums the six module parameter gradients across CP.
     Set reduce_param_grads=False when a framework such as FSDP already
     reduces gradients over the entire CP group. Each rank then receives
-    local contributions for all parameters. Caller-owned G/O projection
+    local contributions for all parameters. Caller-owned projection
     gradients are always local, even when fused. Reduce each gradient once.
     For two low-rank gates, pass g=None, hidden_states and low_rank_gate_weights
-    in (f_a, f_b, g_a, g_b) order. Q/K/V, beta and O remain external.
+    in (f_a, f_b, g_a, g_b) order. Q/K/V, beta logits and O can be fused.
     """
 
     def __init__(
@@ -560,17 +699,18 @@ class MegaKda(_KdaRuntime):
         if cu_seqlens is None:
             return None
         if isinstance(cu_seqlens, torch.Tensor):
+            # Device-only boundaries require a host snapshot for CP routing and workspace sizes.
             cu_seqlens = cu_seqlens.detach().cpu().tolist()
         try:
-            cu = tuple(operator.index(x) for x in cu_seqlens)
+            cu = tuple(map(operator.index, cu_seqlens))
         except TypeError as exc:
             raise ValueError("cu_seqlens must be a 1D sequence of integers") from exc
+        if not allow_empty:
+            # The geometry cache validates strict boundaries on every miss.
+            return cu
         expected = seq_len * self.cp_size
-        if len(cu) < 2 or cu[0] != 0 or cu[-1] != expected or any(
-            a > b or (a == b and not allow_empty) for a, b in zip(cu, cu[1:])
-        ):
-            order = "nondecreasing" if allow_empty else "strictly increasing"
-            raise ValueError(f"Expected {order} cu_seqlens [0, ..., {expected}], got {cu}")
+        if len(cu) < 2 or cu[0] != 0 or cu[-1] != expected or any(a > b for a, b in zip(cu, cu[1:])):
+            raise ValueError(f"Expected nondecreasing cu_seqlens [0, ..., {expected}], got {cu}")
         return cu
 
     def _conv_history(
@@ -606,7 +746,17 @@ class MegaKda(_KdaRuntime):
             cu = tuple(dict.fromkeys(cu))
         return history.contiguous(), cu
 
-    def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params, gates) -> None:
+    def prepare_sequence_metadata(
+        self, cu_seqlens: torch.Tensor | Sequence[int] | None, seq_len: int,
+    ) -> _SequenceMetadata:
+        """Snapshot boundaries and eager compile settings for one batch through backward.
+
+        Prepare again when boundaries, OPP paths or deterministic settings change.
+        """
+        cu = self._normalize_cu_seqlens(cu_seqlens, seq_len)
+        return _sequence_geometry(cu, seq_len, self.cp_size, self.cp_rank, _projection_context(self.A_log.device))
+
+    def _validate_inputs(self, q, k, v, g, beta, g_out, hidden, g_weight, o_weight, params, gates, qkv_weights, b_weight) -> None:
         """Check typed slots before the bridge erases shapes and dtypes."""
         seq = q.shape[-2]
         hd = self.num_heads * self.head_dim
@@ -621,21 +771,29 @@ class MegaKda(_KdaRuntime):
         for name, tensor in (("q", q), ("k", k), ("v", v)):
             check(name, tensor, shape)
         check("beta", beta, shape if self.beta_mode == "channel" else (*shape[:-1], self.num_heads))
+        if b_weight is not None or qkv_weights:
+            check("hidden_states", hidden, (*shape[:-1], hidden.shape[-1]))
+        if b_weight is not None:
+            check("b_proj_weight", b_weight, (beta.shape[-1], hidden.shape[-1]))
+        if qkv_weights:
+            for name, weight in zip(("q", "k", "v"), qkv_weights, strict=True):
+                check(name + "_proj_weight", weight, (hd, hidden.shape[-1]))
         if gates is None:
             check("g", g, shape)
         if gates is not None:
-            if any(t is not None for t in (g, g_out, g_weight, o_weight)):
-                raise ValueError("Low-rank gates replace g and g_out and require a separate output projection")
+            if any(t is not None for t in (g, g_out, g_weight)):
+                raise ValueError("Low-rank gates replace g, g_out and g_proj_weight")
             if not isinstance(gates, tuple) or len(gates) != 4:
                 raise ValueError("low_rank_gate_weights must be (f_a, f_b, g_a, g_b)")
             if hidden is None or hidden.ndim not in (2, 3) or hidden.shape[-1] <= 0:
                 raise ValueError("Low-rank gates require hidden_states with shape [S, K] or [1, S, K]")
             width = hidden.shape[-1]
-            check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
+            if not qkv_weights and b_weight is None:
+                check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
             for name, weight in zip(("f_a", "f_b", "g_a", "g_b"), gates, strict=True):
                 check(name, weight, (self.head_dim, width) if name.endswith("_a") else (hd, self.head_dim))
         elif g_out is not None:
-            if hidden is not None or g_weight is not None:
+            if (hidden is not None and not qkv_weights and b_weight is None) or g_weight is not None:
                 raise ValueError("g_out conflicts with hidden_states and g_proj_weight")
             check("g_out", g_out, shape)
         else:
@@ -644,7 +802,8 @@ class MegaKda(_KdaRuntime):
             if hidden.ndim not in (2, 3) or hidden.shape[-1] <= 0:
                 raise ValueError("hidden_states must have shape [S, K] or [1, S, K] with K > 0")
             width = hidden.shape[-1]
-            check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
+            if not qkv_weights and b_weight is None:
+                check("hidden_states", hidden, (seq, width) if hidden.ndim == 2 else (1, seq, width))
             check("g_proj_weight", g_weight, (hd, width))
         if o_weight is not None:
             if o_weight.ndim != 2 or o_weight.shape[0] <= 0:
@@ -674,15 +833,17 @@ class MegaKda(_KdaRuntime):
         dt_bias: torch.Tensor,
         o_norm_weight: torch.Tensor,
         *,
-        cu_seqlens_tuple: tuple[int, ...] | None,
+        sequence: _SequenceMetadata,
         save_mode_int: int,
         hidden_states2d: torch.Tensor | None = None,
         g_proj_weight: torch.Tensor | None = None,
         o_proj_weight: torch.Tensor | None = None,
-        proj_block_rows: int = 1024,
+        proj_block_rows: int | None = None,
         need_grad: bool = False,
         history: torch.Tensor | None = None,
         gate_weights: tuple[torch.Tensor, ...] = (),
+        qkv_weights: tuple[torch.Tensor, ...] = (),
+        b_proj_weight: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -704,12 +865,9 @@ class MegaKda(_KdaRuntime):
         dummies = self._get_dummies(device)
         is_cp = self.cp_size > 1
 
-        if is_cp:
-            local_cu, has_in_prefix, has_out_suffix, zero_trans = slice_global_cu_seqlens(
-                cu_seqlens_tuple, seq_local=seq_len, cp_size=self.cp_size, cp_rank=self.cp_rank,
-            )
-        else:
-            local_cu, has_in_prefix, has_out_suffix, zero_trans = cu_seqlens_tuple, False, False, True
+        local_cu = sequence.local_cu
+        has_in_prefix, has_out_suffix = sequence.has_in_prefix, sequence.has_out_suffix
+        zero_trans = sequence.zero_trans
 
         is_varlen = local_cu is not None
         if is_varlen:
@@ -727,8 +885,9 @@ class MegaKda(_KdaRuntime):
         # Optional fused pure-BF16 G Proj (runs on idle AICs concurrently with ShortConvSilu)
         g_proj_k_in = 0
         g_proj_extra_bufs: list[torch.Tensor] = []
-        if hidden_states2d is not None and g_proj_weight is not None:
-            hs2d = hidden_states2d.contiguous()
+        # Share one physical input even when X is a strided model-parallel view.
+        hs2d = hidden_states2d.contiguous() if hidden_states2d is not None else None
+        if hs2d is not None and g_proj_weight is not None:
             wg = g_proj_weight.contiguous()
             g_out2d = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
             g_proj_k_in = int(hs2d.shape[1])
@@ -740,7 +899,7 @@ class MegaKda(_KdaRuntime):
             g2d = q2d.new_empty((seq_len, proj_dim))
             g_out2d = torch.empty_like(g2d)
             mids = (q2d.new_empty((seq_len, self.head_dim)), q2d.new_empty((seq_len, self.head_dim)))
-            gate_bufs = [hidden_states2d.contiguous(), *(w.contiguous() for w in gate_weights), *mids]
+            gate_bufs = [hs2d, *(w.contiguous() for w in gate_weights), *mids]
         if g_out2d is None or g2d is None:
             raise ValueError("MegaKda requires both gates or their projections")
 
@@ -757,13 +916,11 @@ class MegaKda(_KdaRuntime):
             o_proj_extra_bufs = [wo, y_out_t]
 
         fold_beta = int(self.beta_mode == "channel")
-        conv_history = None
-        if history is not None:
-            boundary = self.cp_rank * seq_len
-            first = bisect_right(cu_seqlens_tuple, boundary) - 1
-            conv_history = min(3, boundary - cu_seqlens_tuple[first])
+        has_projection = qkv_weights or b_proj_weight is not None or gate_weights or g_proj_k_in or o_proj_n_out
+        context = sequence.tiling_context if has_projection else None
         plan = build_kda950_fwd_plan(
-            conv_history=conv_history,
+            beta_stream=self._beta_stream_k(b_proj_weight, seq_len, num_cubes, context),
+            conv_history=min(sequence.prefix_history, 3) if history is not None else None,
             fold_beta=fold_beta,
             num_cubes=num_cubes,
             num_heads=num_heads,
@@ -783,10 +940,13 @@ class MegaKda(_KdaRuntime):
             g_proj_k_in=g_proj_k_in,
             low_rank_hidden=hidden_states2d.shape[1] if gate_weights else 0,
             o_proj_blocks=o_proj_blocks,
+            local_cu=local_cu,
+            qkv_width=hidden_states2d.shape[1] if qkv_weights else 0,
+            b_proj_width=hidden_states2d.shape[1] if b_proj_weight is not None else 0,
             o_proj_n_out=o_proj_n_out,
             cp_size=self.cp_size,
             cp_mode=self.cp_mode,
-            state_spans=state_document_spans(cu_seqlens_tuple, seq_len, self.cp_rank) if is_cp else None,
+            state_spans=sequence.spans,
             reduce_param_grads=self.reduce_param_grads,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,
@@ -795,11 +955,13 @@ class MegaKda(_KdaRuntime):
             last_seg_start=last_seg_start,
         )
 
-        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device)
+        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(
+            plan, device, context,
+        )
         events_u8.zero_()
 
         keep_core_for_bwd = bool(need_grad and save_mode_int == FS_SAVE_MODE_SAVE)
-        keep_cp_h0_for_bwd = bool(is_cp and need_grad and save_mode_int != FS_SAVE_MODE_SAVE)
+        keep_cp_h0_for_bwd = bool(is_cp and has_in_prefix and need_grad and save_mode_int != FS_SAVE_MODE_SAVE)
         core_slices, core_bytes = _slice_saved_core_specs(seq_len, num_heads, total_chunks)
         scratch_slices, scratch_bytes = _slice_fwd_scratch_specs(seq_len, num_heads, plan.workspace_bytes)
 
@@ -826,37 +988,43 @@ class MegaKda(_KdaRuntime):
             if not need_grad:
                 cp_conv_off = eph_total
                 eph_total += align_up(cp_conv_sz, 512)
-            if not keep_cp_h0_for_bwd:
+            if has_in_prefix and not keep_cp_h0_for_bwd:
                 cp_h0_off = eph_total
                 eph_total += align_up(cp_h0_sz, 512)
         eph = arena.reserve(eph_total, device)
-        fwd_view_key = ("fwd", eph.data_ptr(), seq_len, num_heads, total_chunks, plan.workspace_bytes, keep_core_for_bwd, need_grad, is_cp, keep_cp_h0_for_bwd, seq_num)
+        fwd_view_key = ("fwd", eph.data_ptr(), seq_len, num_heads, total_chunks, plan.workspace_bytes, keep_core_for_bwd, need_grad, is_cp, keep_cp_h0_for_bwd, seq_num if has_in_prefix else 0)
         cached_views = arena.views.get(fwd_view_key)
         if cached_views is None:
             sv_c = tuple(eph[off:off + sz] for off, sz in scratch_slices)
-            core_eph_c = None if keep_core_for_bwd else eph[core_eph_off:core_eph_off + core_bytes]
+            # Only ephemeral views may follow the arena across calls. Saved activations
+            # belong to their autograd context, even when the next plan is identical.
+            core_views = None if keep_core_for_bwd else tuple(
+                eph[core_eph_off + off:core_eph_off + off + size] for off, size in core_slices
+            )
             ocore_eph_c = None if need_grad else eph[ocore_eph_off:ocore_eph_off + ocore_sz]
             orstd_eph_c = None if need_grad else eph[orstd_eph_off:orstd_eph_off + orstd_sz]
             if is_cp:
                 cp_hm_c = eph[cp_hm_off:cp_hm_off + cp_hm_sz]
                 cp_tmpb_c = eph[cp_tmpb_off:cp_tmpb_off + cp_tmpb_sz]
                 cp_conv_eph_c = None if need_grad else eph[cp_conv_off:cp_conv_off + cp_conv_sz]
-                cp_h0_eph_c = None if keep_cp_h0_for_bwd else eph[cp_h0_off:cp_h0_off + cp_h0_sz]
+                cp_h0_eph_c = None
+                if has_in_prefix and not keep_cp_h0_for_bwd:
+                    cp_h0_eph_c = eph[cp_h0_off:cp_h0_off + cp_h0_sz]
             else:
                 cp_hm_c = cp_tmpb_c = cp_conv_eph_c = cp_h0_eph_c = None
-            cached_views = (sv_c, core_eph_c, ocore_eph_c, orstd_eph_c, cp_hm_c, cp_tmpb_c, cp_conv_eph_c, cp_h0_eph_c)
+            cached_views = (sv_c, core_views, ocore_eph_c, orstd_eph_c, cp_hm_c, cp_tmpb_c, cp_conv_eph_c, cp_h0_eph_c)
             arena.remember(fwd_view_key, cached_views)
-        sv, core_eph_c, ocore_eph_c, orstd_eph_c, cp_hm_c, cp_tmpb_c, cp_conv_eph_c, cp_h0_eph_c = cached_views
+        sv, cv, ocore_eph_c, orstd_eph_c, cp_hm_c, cp_tmpb_c, cp_conv_eph_c, cp_h0_eph_c = cached_views
 
         if keep_core_for_bwd:
             core_arena = torch.empty((core_bytes,), dtype=torch.uint8, device=device)
-        else:
-            core_arena = core_eph_c
-        cv = [core_arena[off:off + sz] for off, sz in core_slices]
+            cv = tuple(core_arena[off:off + sz] for off, sz in core_slices)
 
         if need_grad:
-            o_core_t = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
-            o_rstd_t = torch.empty((seq_len, num_heads), dtype=torch.float32, device=device)
+            # Opaque scratch uses byte offsets from the plan. Flat allocations also
+            # reduce shape/stride metadata in the ACLNN TensorList executor key.
+            o_core_t = torch.empty(seq_len * proj_dim, dtype=q2d.dtype, device=device)
+            o_rstd_t = torch.empty(seq_len * num_heads, dtype=torch.float32, device=device)
         else:
             o_core_t = ocore_eph_c
             o_rstd_t = orstd_eph_c
@@ -868,12 +1036,16 @@ class MegaKda(_KdaRuntime):
         if is_cp:
             pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
             if need_grad:
-                cp_conv_state_t = torch.empty((num_heads, 3, 3, 128), dtype=torch.bfloat16, device=device)
+                cp_conv_state_t = torch.empty(num_heads * 3 * 3 * 128, dtype=torch.bfloat16, device=device)
                 cp_conv_state_saved = cp_conv_state_t
             else:
                 cp_conv_state_t = cp_conv_eph_c
-            if keep_cp_h0_for_bwd:
-                cp_h0_t = torch.empty((seq_num, num_heads, 128, 128), dtype=torch.float32, device=device)
+            # A document starting on this rank has no incoming state. The
+            # convolution halo still writes its zero history into a real buffer.
+            if not has_in_prefix:
+                cp_h0_t = dummies["pad512"]
+            elif keep_cp_h0_for_bwd:
+                cp_h0_t = torch.empty(seq_num * num_heads * 128 * 128, dtype=torch.float32, device=device)
                 cp_h0_saved = cp_h0_t
             else:
                 cp_h0_t = cp_h0_eph_c
@@ -922,6 +1094,10 @@ class MegaKda(_KdaRuntime):
             *gate_bufs,
             *cp_extra_bufs,
         ]
+        if qkv_weights:
+            buffers.extend((hs2d, *(t.contiguous() for t in qkv_weights)))
+        if b_proj_weight is not None:
+            buffers.extend((hs2d, b_proj_weight.contiguous()))
         if fold_beta:
             buffers.append(beta2d.contiguous())
         if history is not None:
@@ -971,7 +1147,7 @@ class MegaKda(_KdaRuntime):
         o_rstd_t: torch.Tensor,
         saved_core_arena: torch.Tensor | None,
         *,
-        cu_seqlens_tuple: tuple[int, ...] | None,
+        sequence: _SequenceMetadata,
         save_mode_int: int,
         hidden_states2d: torch.Tensor | None = None,
         g_proj_weight: torch.Tensor | None = None,
@@ -981,6 +1157,10 @@ class MegaKda(_KdaRuntime):
         cp_h0_saved: torch.Tensor | None = None,
         history: torch.Tensor | None = None,
         gates: Sequence[torch.Tensor] = (),
+        qkv_weights: tuple[torch.Tensor, ...] = (),
+        b_proj_weight: torch.Tensor | None = None,
+        need_dx: bool = True,
+        weight_grads: tuple[bool, ...] = (),
     ) -> tuple[torch.Tensor | None, ...]:
         device = q2d.device
         seq_len = int(q2d.shape[0])
@@ -992,12 +1172,9 @@ class MegaKda(_KdaRuntime):
         dummies = self._get_dummies(device)
         is_cp = self.cp_size > 1
 
-        if is_cp:
-            local_cu, has_in_prefix, has_out_suffix, zero_trans = slice_global_cu_seqlens(
-                cu_seqlens_tuple, seq_local=seq_len, cp_size=self.cp_size, cp_rank=self.cp_rank,
-            )
-        else:
-            local_cu, has_in_prefix, has_out_suffix, zero_trans = cu_seqlens_tuple, False, False, True
+        local_cu = sequence.local_cu
+        has_in_prefix, has_out_suffix = sequence.has_in_prefix, sequence.has_out_suffix
+        zero_trans = sequence.zero_trans
 
         is_varlen = local_cu is not None
         if is_varlen:
@@ -1018,15 +1195,28 @@ class MegaKda(_KdaRuntime):
         o_proj_n_out = int(o_proj_weight.shape[0]) if fuse_o_proj else 0
         g_proj_k_in = int(hidden_states2d.shape[1]) if fuse_g_proj else 0
 
-        prefix_history = 0
-        if has_in_prefix and cu_seqlens_tuple is not None:
-            boundary = self.cp_rank * seq_len
-            prefix_history = boundary - cu_seqlens_tuple[bisect_left(cu_seqlens_tuple, boundary) - 1]
         fold_beta = int(self.beta_mode == "channel")
+        projections = (*qkv_weights, b_proj_weight) if b_proj_weight is not None else qkv_weights
+        context = sequence.tiling_context if projections or gates or fuse_g_proj or fuse_o_proj else None
+        # The embedded Stream-K copy path requires aligned K slices.
+        # Preserve the native reduction for dW on an unaligned token tail.
+        native_dw = (b_proj_weight is not None and weight_grads[-1] and context is not None
+                     and not fold_beta and seq_len % 16 != 0)
+        if native_dw:
+            weight_grads = (*weight_grads[:-1], False)
+        beta_stream = None
+        if b_proj_weight is not None and weight_grads[-1]:
+            beta_stream = self._beta_stream_k(b_proj_weight, seq_len, num_cubes, context, backward=True)
         plan = build_kda950_bwd_plan(
-            conv_history=min(prefix_history, 3) if history is not None else None,
+            beta_stream=beta_stream,
+            conv_history=min(sequence.prefix_history, 3) if history is not None else None,
+            input_width=hidden_states2d.shape[1] if projections else 0,
+            project_qkv=bool(qkv_weights),
+            project_beta=b_proj_weight is not None,
+            need_dx=need_dx if projections else True,
+            weight_grads=weight_grads,
             fold_beta=fold_beta,
-            prefix_history=prefix_history,
+            prefix_history=sequence.prefix_history,
             num_cubes=num_cubes,
             num_heads=num_heads,
             seq_len=seq_len,
@@ -1045,7 +1235,7 @@ class MegaKda(_KdaRuntime):
             head_groups=self.head_groups,
             cp_size=self.cp_size,
             cp_mode=self.cp_mode,
-            state_spans=state_document_spans(cu_seqlens_tuple, seq_len, self.cp_rank) if is_cp else None,
+            state_spans=sequence.spans,
             reduce_param_grads=self.reduce_param_grads,
             cp_rank=self.cp_rank,
             has_in_prefix=has_in_prefix,
@@ -1055,7 +1245,9 @@ class MegaKda(_KdaRuntime):
             last_seg_start=int(local_cu[-2]) if is_varlen else 0,
         )
 
-        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(plan, device)
+        runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t = self._get_plan_device_resources(
+            plan, device, context,
+        )
         events_u8.zero_()
 
         core_slices, core_bytes = _slice_saved_core_specs(seq_len, num_heads, total_chunks)
@@ -1074,10 +1266,11 @@ class MegaKda(_KdaRuntime):
             eph_total += align_up(cp_dhm_sz, 512)
             cp_tmpb_off = eph_total
             eph_total += align_up(cp_tmpb_sz, 512)
-            cp_dht_off = eph_total
-            eph_total += align_up(cp_dht_sz, 512)
+            if has_out_suffix:
+                cp_dht_off = eph_total
+                eph_total += align_up(cp_dht_sz, 512)
         eph = arena.reserve(eph_total, device)
-        bwd_view_key = ("bwd", eph.data_ptr(), seq_len, num_heads, total_chunks, num_vecs, plan.workspace_bytes, is_recompute, is_cp, seq_num)
+        bwd_view_key = ("bwd", eph.data_ptr(), seq_len, num_heads, total_chunks, num_vecs, plan.workspace_bytes, is_recompute, is_cp, seq_num if has_out_suffix else 0)
         cached_bviews = arena.views.get(bwd_view_key)
         if cached_bviews is None:
             bwd_arena_c = eph[:bwd_bytes]
@@ -1090,7 +1283,7 @@ class MegaKda(_KdaRuntime):
             if is_cp:
                 cp_dhm_c = eph[cp_dhm_off:cp_dhm_off + cp_dhm_sz]
                 cp_tmpb_c = eph[cp_tmpb_off:cp_tmpb_off + cp_tmpb_sz]
-                cp_dht_c = eph[cp_dht_off:cp_dht_off + cp_dht_sz]
+                cp_dht_c = eph[cp_dht_off:cp_dht_off + cp_dht_sz] if has_out_suffix else None
             else:
                 cp_dhm_c = cp_tmpb_c = cp_dht_c = None
             cached_bviews = (bv_c, recomp_cv_c, cp_dhm_c, cp_tmpb_c, cp_dht_c)
@@ -1119,7 +1312,7 @@ class MegaKda(_KdaRuntime):
         o_proj_extra_bufs: list[torch.Tensor] = []
         d_w_o: torch.Tensor | None = None
         if fuse_o_proj:
-            d_out_norm_buf = torch.empty((seq_len, proj_dim), dtype=q2d.dtype, device=device)
+            d_out_norm_buf = torch.empty(seq_len * proj_dim, dtype=q2d.dtype, device=device)
             d_w_o = torch.empty_like(o_proj_weight, memory_format=torch.contiguous_format)
             o_proj_extra_bufs = [d_out_c, o_proj_weight.contiguous(), out_norm_t.contiguous(), d_w_o]
         else:
@@ -1139,16 +1332,19 @@ class MegaKda(_KdaRuntime):
             # Match the plan's X, four weights, two intermediates, four dW, two dX and two dMid.
             x = hidden_states2d.contiguous()
             gate_grads = [torch.empty_like(w, memory_format=torch.contiguous_format) for w in gates[:4]]
-            dx_f, dx_g = torch.empty_like(x), torch.empty_like(x)
+            dx_f = torch.empty_like(x)
+            # The second plane holds one branch's partial dX until the AIV add releases it.
+            dx_g = x.new_empty(2 * x.numel()) if projections and need_dx else torch.empty_like(x)
             gate_bufs = [x, *(t.contiguous() for t in gates), *gate_grads, dx_f, dx_g,
-                         torch.empty_like(gates[4]), torch.empty_like(gates[5])]
+                         gates[4].new_empty(gates[4].numel()), gates[5].new_empty(gates[5].numel())]
 
         cp_extra_bufs: list[torch.Tensor] = []
         if is_cp:
             pool = FsCpShmemPool.get_buffers(num_heads, self.cp_group, device, plan.cp_policy)
             cp_conv_buf = cp_conv_state_saved.contiguous() if cp_conv_state_saved is not None else dummies["pad512"]
             cp_h0_buf = cp_h0_saved.contiguous() if cp_h0_saved is not None else dummies["pad512"]
-            cp_extra_bufs = [pool.send, pool.recv, cp_conv_buf, cp_dhm_c, cp_tmpb_c, cp_dht_c, cp_h0_buf]
+            cp_dht_buf = cp_dht_c if has_out_suffix else dummies["pad512"]
+            cp_extra_bufs = [pool.send, pool.recv, cp_conv_buf, cp_dhm_c, cp_tmpb_c, cp_dht_buf, cp_h0_buf]
 
         buffers: list[torch.Tensor] = [
             subtasks_i32,
@@ -1196,6 +1392,30 @@ class MegaKda(_KdaRuntime):
         if history is not None:
             d_history = history.clone()
             buffers.append(d_history)
+        projection_grads = [None] * 4
+        if projections:
+            if not gates and not fuse_g_proj:
+                buffers.append(hidden_states2d.contiguous())
+            buffers.extend(w.contiguous() for w in projections)
+            # Share one output slot via disjoint row ranges, without concatenating any inputs.
+            sizes = [w.shape[0] for w in projections]
+            dw = hidden_states2d.new_empty((sum(sizes), hidden_states2d.shape[1])) if any(weight_grads) else dummies["pad512"]
+            buffers.append(dw)
+            if any(weight_grads):
+                indices = [0, 1, 2] if qkv_weights else []
+                if b_proj_weight is not None:
+                    indices.append(3)
+                for i, part, need in zip(indices, dw.split(sizes), weight_grads, strict=True):
+                    if need:
+                        projection_grads[i] = part
+            if not gates:
+                scratch = dummies["pad512"]
+                if need_dx:
+                    planes = 2 if not fuse_g_proj and len(projections) > 1 else 1
+                    scratch = hidden_states2d.new_empty((planes, *hidden_states2d.shape))
+                    if not fuse_g_proj:
+                        d_x_g = scratch[0]
+                buffers.append(scratch)
         launch_meta_u8 = self._get_launch_meta(plan, buffers, device)
 
         if is_cp:
@@ -1206,16 +1426,17 @@ class MegaKda(_KdaRuntime):
         else:
             mega_kda_950_op(buffers, runtime_u8, events_u8, diag_u8, launch_meta_u8)
 
-        if gates:
-            # Both branches share the same hidden input. Its other contributions remain with autograd.
-            d_x_g = dx_f.add_(dx_g)
+        if native_dw:
+            projection_grads[3] = torch.mm(dbeta_out.T, hidden_states2d)
+        if gates and need_dx:
+            d_x_g = dx_f if projections else dx_f.add_(dx_g)
 
         return (
-            dq_out,
-            dk_out,
-            dv_out,
+            None if qkv_weights else dq_out,
+            None if qkv_weights else dk_out,
+            None if qkv_weights else dv_out,
             None if gates else dg_out,
-            dbeta_out,
+            None if b_proj_weight is not None else dbeta_out,
             None if fuse_g_proj or gates else dg_norm_out,
             dw_conv_q,
             dw_conv_k,
@@ -1226,38 +1447,57 @@ class MegaKda(_KdaRuntime):
             d_x_g,
             d_w_g,
             d_w_o,
+            *projection_grads,
             d_history,
             *gate_grads,
         )
 
     def forward(
         self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        q: torch.Tensor | None,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
         g: torch.Tensor | None,
-        beta: torch.Tensor,
+        beta: torch.Tensor | None,
         g_out: torch.Tensor | None = None,
         *,
-        cu_seqlens: torch.Tensor | Sequence[int] | None = None,
+        cu_seqlens: torch.Tensor | Sequence[int] | _SequenceMetadata | None = None,
         save_mode: str | None = None,
         hidden_states: torch.Tensor | None = None,
         g_proj_weight: torch.Tensor | None = None,
         o_proj_weight: torch.Tensor | None = None,
-        proj_block_rows: int = 1024,
+        proj_block_rows: int | None = None,
+        b_proj_weight: torch.Tensor | None = None,
+        qkv_proj_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         low_rank_gate_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         initial_state: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        if q.ndim not in (2, 3):
+        if qkv_proj_weights is not None:
+            if not isinstance(qkv_proj_weights, tuple) or len(qkv_proj_weights) != 3:
+                raise ValueError("qkv_proj_weights must be (wq, wk, wv)")
+            if any(t is not None for t in (q, k, v)):
+                raise ValueError("Provide qkv_proj_weights or projected Q/K/V, not both")
+            if hidden_states is None or hidden_states.ndim not in (2, 3) or hidden_states.shape[-1] <= 0:
+                raise ValueError("QKV projection requires hidden_states [S,K] or [1,S,K]")
+            shape = (*hidden_states.shape[:-1], self.num_heads * self.head_dim)
+            q, k, v = (hidden_states.new_empty(shape) for _ in range(3))
+        if q is None or k is None or v is None or q.ndim not in (2, 3):
             raise ValueError("q must have shape [S, H*D] or [1, S, H*D]")
         if q.shape[-2] == 0 and initial_state is None:
             raise ValueError("q sequence length must be positive")
+        if b_proj_weight is not None:
+            if beta is not None:
+                raise ValueError("Provide b_proj_weight or beta logits, not both")
+            if hidden_states is None or hidden_states.ndim not in (2, 3) or hidden_states.shape[-1] <= 0:
+                raise ValueError("Beta projection requires hidden_states [S,K] or [1,S,K]")
+            channels = self.num_heads * (self.head_dim if self.beta_mode == "channel" else 1)
+            beta = q.new_empty((*q.shape[:-1], channels))
         params = (
             self.q_conv1d_weight, self.k_conv1d_weight, self.v_conv1d_weight,
             self.A_log, self.dt_bias, self.o_norm_weight,
         )
         self._validate_inputs(q, k, v, g, beta, g_out, hidden_states, g_proj_weight, o_proj_weight,
-                              params, low_rank_gate_weights)
+                              params, low_rank_gate_weights, qkv_proj_weights, b_proj_weight)
         gate_weights = low_rank_gate_weights or ()
         is_3d = q.ndim == 3
         if is_3d:
@@ -1272,13 +1512,33 @@ class MegaKda(_KdaRuntime):
             q2d, k2d, v2d, g2d, beta2d, g_out2d = q, k, v, g, beta, g_out
             hs2d = hidden_states.squeeze(0) if (hidden_states is not None and hidden_states.ndim == 3) else hidden_states
         seq_len = int(q2d.shape[0])
-        cu_tuple = self._normalize_cu_seqlens(cu_seqlens, seq_len, allow_empty=initial_state is not None)
         history = None
+        if isinstance(cu_seqlens, _SequenceMetadata):
+            sequence = cu_seqlens
+            if (sequence.seq_len, sequence.cp_size, sequence.cp_rank) != (seq_len, self.cp_size, self.cp_rank):
+                raise ValueError("Prepared sequence metadata does not match local length, CP size or rank")
+            cu_seqlens = sequence.global_cu
+        elif initial_state is None:
+            cu = self._normalize_cu_seqlens(cu_seqlens, seq_len)
+            projected = (qkv_proj_weights or gate_weights or b_proj_weight is not None
+                         or g_proj_weight is not None or o_proj_weight is not None)
+            context = _projection_context(q.device) if projected else None
+            sequence = _sequence_geometry(cu, seq_len, self.cp_size, self.cp_rank, context)
         if initial_state is not None:
-            bounds = cu_tuple if cu_tuple is not None else (0, seq_len * self.cp_size)
-            history, cu_tuple = self._conv_history(initial_state, bounds, q2d)
+            bounds = self._normalize_cu_seqlens(cu_seqlens, seq_len, allow_empty=True)
+            history, live_cu = self._conv_history(initial_state, bounds or (0, seq_len * self.cp_size), q2d)
+            if seq_len:
+                sequence = self.prepare_sequence_metadata(live_cu, seq_len)
+            # The stateful convolution owns all three branches and their FP32 history.
+            # Supply complete projections through the regular autograd path.
+            if qkv_proj_weights is not None:
+                q2d, k2d, v2d = (torch.nn.functional.linear(hs2d, w) for w in qkv_proj_weights)
+                qkv_proj_weights = None
+            if b_proj_weight is not None:
+                beta2d = torch.nn.functional.linear(hs2d, b_proj_weight)
+                b_proj_weight = None
         sources = (q2d, k2d, v2d, g2d, beta2d, g_out2d, hs2d, *params,
-                   g_proj_weight, o_proj_weight, history, *gate_weights)
+                   g_proj_weight, o_proj_weight, history, *(qkv_proj_weights or ()), b_proj_weight, *gate_weights)
         need_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in sources)
         mode_int = resolve_save_mode(save_mode if save_mode is not None else self.save_mode, need_grad=need_grad)
         if not seq_len:
@@ -1292,20 +1552,23 @@ class MegaKda(_KdaRuntime):
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
                 *params,
                 hs2d, g_proj_weight, o_proj_weight,
-                self, cu_tuple, mode_int, int(proj_block_rows), history, *gate_weights,
+                self, sequence, mode_int, proj_block_rows, *(qkv_proj_weights or (None, None, None)),
+                b_proj_weight, history, *gate_weights,
             )
         else:
             out2d, *_ = self._execute_fwd_950(
                 q2d, k2d, v2d, g2d, beta2d, g_out2d,
                 *params,
-                cu_seqlens_tuple=cu_tuple,
+                sequence=sequence,
                 save_mode_int=mode_int,
                 hidden_states2d=hs2d,
                 g_proj_weight=g_proj_weight,
                 o_proj_weight=o_proj_weight,
-                proj_block_rows=int(proj_block_rows),
+                proj_block_rows=proj_block_rows,
                 need_grad=False,
                 history=history,
                 gate_weights=gate_weights,
+                qkv_weights=qkv_proj_weights or (),
+                b_proj_weight=b_proj_weight,
             )
         return out2d.unsqueeze(0) if is_3d else out2d

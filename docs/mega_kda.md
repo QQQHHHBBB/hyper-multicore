@@ -1,5 +1,7 @@
 # MegaKDA（Ascend 950DT / Arch35）
 
+`MegaKda` 在 Ascend 950DT（`arch35 / DAV_3510`）上以 AIMix 持久核执行 Kimi Delta Attention（KDA）。整层覆盖短卷积与 SiLU、分块递推、上下文并行（CP）状态交换与归并、Gated-RMSNorm 和相应反向。调用方还可传入 Q、K、V、B、双低秩 F/G 和 O 的权重，将这些投影及梯度纳入同一调度。
+
 `MegaKda` 在 Ascend 950DT（`arch35 / DAV_3510`）上以单次 AIMix 持久核执行 Kimi Delta Attention（KDA）整段非 Linear 训练计算：将 Q/K/V 短卷积与 SiLU 激活、KDA 分块正反向递推、跨卡上下文并行（CP）状态交换与归并、输出 Gated-RMSNorm 及 Beta Sigmoid 反向统一组织在同一持久核内，外围保持 `BSND/TND`（token-major）零转置衔接。
 
 已有注意力层只需替换分块注意力时，可从[纯注意力入口](#只执行分块注意力)开始。详细架构设计与实测评估见 [MegaKDA 设计文档](design/mega_kda_design.md)。
@@ -51,9 +53,41 @@ loss.backward()
 
 令 H 为头数，D 固定为 128，S 为本卡序列长度。输入都在同一 NPU 上。
 `q`、`k`、`v`、`g` 和 `g_out` 为 BF16，形状为 `[S, H*D]` 或 `[1, S, H*D]`。
+
+连续的 `[T,H,D]`（TND）或 `[1,S,H,D]`（BSND）可用 `flatten(-2)` 合并头和通道，无需转置。核内投影直接传 `[T,K]` 或 `[1,S,K]` 的 `hidden_states`。两种表示在本卡有效 token、文档边界和投影形状相同时共用调度。定长或变长由实际边界决定。整层不直接接收四维 Q/K/V。若 B 大于 1，应先去除 padding，按文档顺序打包并提供真实的全局 `cu_seqlens`，再按 CP 连续等分。独立文档不能共享卷积历史或递推状态。
+
 默认 `beta_mode="scalar"`，`beta` 的最后一维为 H。构造 `MegaKda` 时指定 `beta_mode="channel"` 可启用逐通道 beta，最后一维为 H*D。两种模式的其他维度均与 q 一致，输入为 BF16 logits。逐通道模式支持双低秩 F/G 投影。非连续输入会在入队前连续化。
 默认要求 S 为正，启用上下文并行时每个 rank 至少提供 3 个 token。若传入卷积初态且所有文档均为空，允许 S 为 0，返回空输出，反向梯度均为零。
 可选的 `cu_seqlens` 为全局文档边界，从 0 到 `S * cp_size`，所有 rank 传相同内容。默认要求严格递增。传入卷积初态时允许相邻边界相同，表示空文档。
+
+同一批次有多层共享边界时，可以在投影前调用 `meta = core.prepare_sequence_metadata(cu_seqlens, seq_len=S)`，其中 S 是本卡 token 数。各层通过 `cu_seqlens=meta` 复用这份不可变快照。优先传 CPU 边界或 Python 序列，传入 NPU Tensor 会在准备时回读一次。直接把 NPU Tensor 传给各层仍会逐次回读。文档边界变化时重新准备，不能跨 CP rank、组大小或分片长度复用。
+
+模块按边界值、本卡长度、CP 组大小和 rank 自动复用文档切分结果。直接传入的张量会按当前值重新读取。快照保存本批次的 eager 编译配置。投影使用 CANN 分块时，模块在复用设备任务前核对当前配置，发现变化会提示重新准备快照。请在同一批次从正向到反向保持 OPP 路径、确定性设置及 TBE 上下文不变。配置变化后重新准备快照即可。直接传入边界的融合投影在每次正向读取当前配置，反向复用本次正向的选择。
+
+可选的输入投影调用为 `layer(None, None, None, g, beta, g_out, hidden_states=x, qkv_proj_weights=(wq, wk, wv))`。三份无偏置 BF16 权重均为 `[H*128, K]`。前向按 token 块做全 K 投影，用原 ShortConv 处理已就绪的行。CP 先投影最后一块以提供卷积历史。尾块按一轮输出 tile 切分，非整轮的余数并入尾块。以 32 个 Cube、H=32、D=128 为例，每轮有 16 个输出列块和 2 个行块，覆盖 512 行。1K 会拆为尾部 512 行和主体 512 行，少于两轮时保留整段。在 CP 下，Halo 只等待尾块的 Q、K、V 三个投影完成。宽度为 4 的卷积只传递最后 3 行历史，文档起点之前的历史补零。反向在卷积梯度和边界回传就绪后，在核内执行三路投影的 dX、dW。投影权重梯度由调用方跨 CP 汇总。
+
+传入 `b_proj_weight` 时，令 `beta=None`，模块在核内计算无偏置 BF16 投影 `hidden_states @ b_proj_weight.T`，再沿用原有的 sigmoid 及梯度链路。标量模式的权重为 `[H, K]`，逐通道模式为 `[H*128, K]`。可独立使用，也可同时融合所有输入和输出投影。
+
+```python
+y = layer(None, None, None, None, None,
+          hidden_states=x, qkv_proj_weights=(wq, wk, wv),
+          b_proj_weight=wb, low_rank_gate_weights=(fa, fb, ga, gb),
+          o_proj_weight=wo, cu_seqlens=meta)
+```
+
+若希望保持 B 的原生矩阵乘实现，可以先计算 BF16 logits，再传入 `beta`。不要在外部做 sigmoid。QKV、双低秩 F/G 和 O 仍可融合。
+
+```python
+beta = torch.mm(x, wb.T)  # x 为二维 [S, K]
+y = layer(None, None, None, None, beta,
+          hidden_states=x, qkv_proj_weights=(wq, wk, wv),
+          low_rank_gate_weights=(fa, fb, ga, gb),
+          o_proj_weight=wo, cu_seqlens=meta)
+```
+
+启用输出投影时，默认将至少 2048 行的输入分成两个连续窗口，首窗向上对齐到 512 行。较短的输入使用一个窗口。可用 `proj_block_rows` 指定窗口行数，例如传入 1024 恢复原有的分块。每个窗口在全部头完成归一化后启动输出投影。
+
+各投影复用同一个 BF16 GEMM。双低秩与 QKV、B 同时启用时，共享输入的梯度按 F、G、V、K、Q、B 的顺序在核内逐次累加，每次舍入到 BF16。这样保留了先在外部算 B 再调用 QKV 融合模块时的加法顺序。其他外部计算图可能使用不同的加法顺序。原生矩阵乘和核内 GEMM 对窄矩阵的归约顺序可能不同。即使投影输出一致，权重梯度也可能出现差异。应在目标形状和软件版本上分别核对输出、输入梯度和参数梯度。需要保留外部 B 投影的归约顺序时，继续传入 `beta`。更换版本时请同步更新设备算子与 Python 包。
 
 三个深度卷积权重各有 `H*D` 行、4 个抽头，可保留单例输入通道。
 归一化权重为 `[D]`。这些权重均使用 BF16。
@@ -64,6 +98,11 @@ loss.backward()
 已在外部生成衰减门 `g` 时，提供 `g_out` 或同时提供 `hidden_states` 和 `g_proj_weight`，两种方式互斥。
 后者融合 G 投影，输入宽度为 K，权重形状为 `[H*D, K]`。
 可选的 `o_proj_weight` 为 `[N, H*D]`，将返回值的最后一维变为 N。
+**自动选择投影分块**。在可用的 eager TBE 环境中，融合投影自动查询 CANN MatMulV3，在同一编译配置下复用兼容的分块。缺少 TBE、使用图上下文或调优库时沿用内置分块。两种保存模式使用相同的选择规则。
+
+- 标量 beta 的投影和权重梯度分别查询 CANN MatMulV3。匹配单轮 Stream-K 模板时，Cube 按原生 K 分段生成 FP32 部分和，Vector 按原顺序归并后舍入到 BF16。B 的输入梯度仍走完整 K。该路径会用到每个 Cube 256 KiB 的临时空间，前向与 Prepare 复用，反向单独预留。
+- 单卡 token 数按 16 行不对齐时，标量 B 的权重梯度在核外用原生矩阵乘计算。前向和输入梯度保持融合。显式卷积初态的例外见下文。
+- 其余投影可以复用兼容的完整 K 基本块。未知模板或不兼容的 Stream-K 几何沿用完整 K 路径，可能与核外舍入顺序不同。对齐要求严格时，应核对目标版本、输入形状和计算图，必要时保留核外 B。
 训练支持 `save` 和 `recompute`。关闭梯度或没有任何可求导输入和参数时使用推理路径。
 
 **可选的 Q/K/V 卷积初态**
@@ -81,19 +120,21 @@ y = core(q_p, k_p, v_p, g_p, b_p, go_p, cu_seqlens=bounds, initial_state=states)
 d_initial_state = torch.autograd.grad(y, states, grad_outputs=torch.ones_like(y))
 ```
 
+显式提供 `initial_state` 时，模块先用 PyTorch Linear 计算传入权重对应的 QKV 与 B，保留完整三路卷积对 FP32 历史的处理和梯度。此时 QKV 与 B 的投影在核外执行。含空文档的边界请直接通过 `cu_seqlens` 传入，普通预处理快照要求边界严格递增。
+
 使用 `loss.backward()` 时可从三个叶张量的 `.grad` 取得相同形状的 FP32 梯度。占位行和空文档梯度均为零。需要零初态处的梯度时，请显式传入可求导的零张量。省略 `initial_state` 会沿用现有卷积路径。带初态时，前向按 FP32 累加，反向按参考卷积约定先将激活前的值舍入到 BF16，再以 FP32 计算 SiLU 导数。
 
 CP 模式下所有 rank 传入相同的全局初态。文档跨卡时，后续卡优先使用前卡真实 token 补齐窗口。若前卡只有 1 或 2 个该文档的 token，仍从显式初态补足余下位置。反向通过现有 Halo 将跨卡贡献返回，只有包含文档起点的 rank 保留该文档的初态梯度。需要在每个 rank 获取全部文档的梯度时，由调用方对这些梯度做一次 CP 组求和。`reduce_param_grads` 只控制参数梯度。
 
-**双低秩投影**。输入 `x` 为 BF16，形状为 `[S, K]` 或 `[1, S, K]`。F、G 各自先投影到 128 维，再扩展至 `H*128`。两路均无偏置。按 PyTorch Linear 顺序传入权重，A 形状为 `[128, K]`，B 为 `[H*128, 128]`。Q/K/V、beta 与 O 保留在外部。
+**双低秩投影**。输入 `x` 为 BF16，形状为 `[S, K]` 或 `[1, S, K]`。F、G 各自先投影到 128 维，再扩展至 `H*128`。两路均无偏置。按 PyTorch Linear 顺序传入权重，A 形状为 `[128, K]`，B 为 `[H*128, 128]`。可以传入外部 beta 或使用上述 B 投影。可选传入 O 投影权重。
 
 ```python
 y = layer(q, k, v, None, beta, hidden_states=x,
-          low_rank_gate_weights=(f_a.weight, f_b.weight, g_a.weight, g_b.weight))
-y = o_proj(y)
+          low_rank_gate_weights=(f_a.weight, f_b.weight, g_a.weight, g_b.weight),
+          o_proj_weight=o_proj.weight)
 ```
 
-此时不可再传入已计算的门值、`g_proj_weight` 或 `o_proj_weight`。四个权重的梯度均为本地贡献。CP 训练中，F 在 A1 之前完成，G 的扩展与前向状态交换并行。反向将已就绪的 G 梯度安排在状态交换时计算，F 梯度在 A6 后与短卷积反向并行。两路对输入的梯度在返回前相加。
+此时不可再传入已计算的门值或 `g_proj_weight`。这些投影权重的梯度均为本地贡献。CP 训练中，F 在 A1 之前完成。发送所需的状态摘要就绪后，G 的两级投影可与前向状态交换重叠。反向将已就绪的 G 梯度安排在状态交换期间，F 梯度在 A6 后计算。两路对输入的梯度在返回前相加。
 
 构造 `MegaKda` 时用 `reduce_param_grads` 指定三个卷积权重、归一化权重、`A_log` 和 `dt_bias` 的梯度归约方式。
 
@@ -179,6 +220,10 @@ CP 大小为 1 到 128 之间的 2 的幂。CP1 不通信。
 单 QP、纯 MTE 和多工作者并发写同一 peer 的路径使用 MTE。
 跨卡状态接收方在同一条流上完成上一轮读取后，向本轮发送方发布可写代次。卷积边界和参数梯度仍在接收方消费完成后发送 ACK。
 前向与反向各使用两个接收区，代次即将超出 int32 时全组排空并重置。
+
+变长批次可以逐步改变文档边界。模块会重新核对通信范围、短尾分支和分块信息，复用相同的执行队列。本卡长度和任务依赖不变时，文档数、chunk 数及各输出窗口的 chunk 范围可以变化。模块按本批次更新分核、工作区大小和偏移。无跨卡入边时省去 H0，无出边时省去 dHT。即使各文档的 chunk 数保持不变，卷积和状态计算仍使用本批次的实际 token 边界。多批前向后再反向时，每批使用各自的边界快照。可以先在 `torch.inference_mode()` 下预热同一个模块，再回到训练。
+
+完整层的变长反向中，标量 beta 路径可在不同本卡长度间复用相同的任务依赖。卷积分块、梯度累加参与核数或窄矩阵分块改变时，会重新匹配模板。每次按实际长度绑定 MatMul 形状、Stream-K 参数、工作区和梯度偏移。相同的文档布局可以复用只读记录，缓存有容量上限。不同层的可写记录、同步事件和通信代次相互隔离。复用队列不代表 ACLNN 执行器一定命中。
 
 同一模块在每台设备上固定使用一条流。`share_pool=True` 允许同设备同流的层复用临时工作区。
 `share_pool=False` 为本层保留独立临时工作区。反向需要保存的激活始终独立分配。

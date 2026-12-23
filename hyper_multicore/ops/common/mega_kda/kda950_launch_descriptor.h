@@ -9,8 +9,8 @@
 namespace MulticoreKda950 {
 
 constexpr uint32_t KDA950_LAUNCH_MAGIC = 0x4B443935U;  // "KD95"
-constexpr uint32_t KDA950_LAUNCH_VERSION = 3U;
-constexpr uint32_t KDA950_BUFFER_LIMIT = 80U;
+constexpr uint32_t KDA950_LAUNCH_VERSION = 4U;
+constexpr uint32_t KDA950_BUFFER_LIMIT = 88U;
 constexpr uint32_t KDA950_INVALID_BUF = 0xFFFFFFFFU;
 constexpr uint32_t KDA950_SUBTASK_SLOT_BYTES = 512U;
 constexpr uint32_t KDA950_A2_MAX_CORE_BOUNDS = 32U;
@@ -28,7 +28,7 @@ struct Kda950LaunchDescriptor {
 };
 static_assert(offsetof(Kda950LaunchDescriptor, runtime_bytes) == 0, "runtime_bytes must sit at offset 0");
 static_assert(offsetof(Kda950LaunchDescriptor, event_bytes) == 8, "event_bytes must sit at offset 8");
-static_assert(sizeof(Kda950LaunchDescriptor) == 680, "Kda950LaunchDescriptor size mismatch");
+static_assert(sizeof(Kda950LaunchDescriptor) == 744, "Kda950LaunchDescriptor size mismatch");
 
 // 64B cache-line aligned (8 x 64B) self-contained subtask descriptor stored in buffers[0].
 struct Kda950SubtaskRecord {
@@ -108,6 +108,11 @@ static_assert(sizeof(Kda950Bf16GemmTiling) == 32, "Kda950Bf16GemmTiling size mis
 // TASK_MATMUL flags select the full-K tile. Zero retains the default Blaze tile.
 constexpr uint32_t KDA950_BF16_GEMM_TILE_M64_N128 = 1U;
 constexpr uint32_t KDA950_BF16_GEMM_TILE_M128_N128 = 2U;
+constexpr uint32_t KDA950_BF16_GEMM_TILE_DW128 = 3U;
+constexpr uint32_t KDA950_BF16_GEMM_TILE_M256_N128_K64 = 4U;
+constexpr uint32_t KDA950_BF16_GEMM_TILE_M128_N256_K64 = 5U;
+constexpr uint32_t KDA950_BF16_STREAMK_NT = 6U;
+constexpr uint32_t KDA950_BF16_STREAMK_TN = 7U;
 constexpr uint32_t KDA950_BF16_GEMM_NN = 0U;
 constexpr uint32_t KDA950_BF16_GEMM_NT = 1U;
 constexpr uint32_t KDA950_BF16_GEMM_TN = 2U;
@@ -197,7 +202,7 @@ struct Kda950CpShmemTiling {
   uint32_t headCount;
   uint32_t seqLen;
   uint32_t seqNum;
-  uint32_t roundIdx;       // 0..6 for doubling scan / param butterfly
+  uint32_t roundIdx;       // scan round, or first peer for Direct exchange
   uint32_t numRounds;      // ceil(log2(cpSize - 1)) for scan, log2(cpSize) for param
   uint32_t boundaryEnd;    // firstSegEnd (bwd) or lastSegStart (fwd)
   uint32_t gen;            // monotonic generation counter per direction (>= 1)

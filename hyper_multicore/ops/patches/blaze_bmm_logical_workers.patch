@@ -212,3 +212,85 @@
              Blaze::Gemm::CeilDiv(UB2GM_SRCGAP_UNIT, aivParams_.curAlignedNInAiv));
          uint64_t mBurstCnt = Blaze::Gemm::CeilDiv(aivParams_.curML1InAiv, mBurstBase_);
          uint64_t mBurstTail = aivParams_.curML1InAiv - (mBurstCnt - 1) * mBurstBase_;
+--- a/include/blaze/gemm/kernel/kernel_matmul_streamk.h
++++ b/include/blaze/gemm/kernel/kernel_matmul_streamk.h
+@@ -69,6 +69,13 @@
+ 
+     __aicore__ inline void operator()(Params const& params)
+     {
++        Run<false>(params, AscendC::GetBlockIdx(), AscendC::GetTaskRation());
++    }
++
++    // Task workers publish and wait through the enclosing graph.
++    template <bool Task>
++    __aicore__ inline void Run(Params const& params, uint32_t lane, uint32_t ratio)
++    {
+         Init(params);
+ 
+         if (params.schParams.usedCoreNum <= 0) {
+@@ -85,20 +92,21 @@
+         skBlockNums_ = Blaze::Gemm::CeilDiv(k_, params.schParams.singleCoreK);
+ 
+         if ASCEND_IS_AIC {
+-            ProcessOnAic(params, bs);
++            ProcessOnAic<Task>(params, bs, lane);
+         }
+ 
+         if ASCEND_IS_AIV {
+-            ProcessOnAiv(params, bs);
++            ProcessOnAiv<Task>(params, bs, lane, ratio);
+         }
+     }
+ 
+ private:
+-    __aicore__ inline void ProcessOnAic(Params const& params, BlockScheduler& bs)
++    template <bool Task>
++    __aicore__ inline void ProcessOnAic(Params const& params, BlockScheduler& bs, int64_t curBlockIdx)
+     {
+         BlockMmad blockMmad;
+-        int64_t curBlockIdx = AscendC::GetBlockIdx();
+         if (curBlockIdx >= bs.GetCoreNums()) {
++            if constexpr (Task) return;
+             AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIC_SYNC_AIV_FLAG);
+             AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIC_SYNC_AIV_FLAG + FLAG_ID_MAX);
+             return;
+@@ -181,7 +189,7 @@
+             blockMmad(gmBlockA, gmBlockB, gmBlockBias, gmBlockC, gmWorkSpace, singleCoreShape, coordK,
+                       bs.CheckIsSkScene(tmpBlockIdx));
+ 
+-            if (tmpBlockIdx + usedCoreNum >= totalBlockNums) {
++            if (!Task && tmpBlockIdx + usedCoreNum >= totalBlockNums) {
+                 AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIC_SYNC_AIV_FLAG);
+                 AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(AIC_SYNC_AIV_FLAG + FLAG_ID_MAX);
+             }
+@@ -190,24 +198,21 @@
+         Blaze::Gemm::UnsetHF32(params.schParams.isHf32);
+     }
+ 
+-    __aicore__ inline void ProcessOnAiv(Params const& params, BlockScheduler& bs)
++    template <bool Task>
++    __aicore__ inline void ProcessOnAiv(Params const& params, BlockScheduler& bs, uint32_t lane, uint32_t ratio)
+     {
+         int64_t usedCoreNum = params.schParams.usedCoreNum;
+         uint64_t lastLoopTotalCnt = (mBlockNums_ * nBlockNums_ * batch_ % usedCoreNum) * skBlockNums_;
+-        uint64_t curBlockIdxInAiv = AscendC::GetBlockIdx();
+-        if (curBlockIdxInAiv >= lastLoopTotalCnt * AscendC::GetTaskRation()) {
++        if constexpr (!Task) {
+             AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIC_SYNC_AIV_FLAG);
+             AscendC::SyncAll();
+-            return;
+-        }
+-
+-        AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIC_SYNC_AIV_FLAG);
+-        AscendC::SyncAll();
++        }
++        if (lane >= lastLoopTotalCnt * ratio) return;
+         BlockEpilogue epilogueOp;
+         // size of m in L1 & L0 & singlecore, per core use L1 once in stream k
+         BlockShape l1Block = {params.schParams.baseM, params.schParams.baseN, params.schParams.kL1, 1};
+         epilogueOp.Init(params.epilogueParams, params.problemShape, l1Block,
+-                        {mBlockNums_, nBlockNums_, skBlockNums_, batch_}, usedCoreNum, bs.CheckIsSkScene(0));
++                        {mBlockNums_, nBlockNums_, skBlockNums_, batch_}, usedCoreNum, bs.CheckIsSkScene(0), lane, ratio);
+         epilogueOp();
+     }
+ 

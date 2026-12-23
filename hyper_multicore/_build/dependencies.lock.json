@@ -343,8 +343,8 @@
           },
           {
             "path": "hyper_multicore/ops/patches/blaze_bmm_logical_workers.patch",
-            "sha256": "3d165317c17ceed8251e9d9e4e16bd6291b59211e1f33f85909d7b3d6c236aa0",
-            "purpose": "Use task-local Cube and Vector workers in the standard dense MXFP8 BMM and Stream-K reduction",
+            "sha256": "330e6d93ab50dd1f8c1f6b5aad27ac97b6cb2d6b60af3cae5a74585f44587c3b",
+            "purpose": "Use task-local Cube and Vector workers in the standard dense MXFP8 BMM and BF16/MXFP8 Stream-K reduction",
             "architectures": [
               "arch35"
             ]

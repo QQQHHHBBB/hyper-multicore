@@ -18,10 +18,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 import struct
-from threading import RLock
 
 from hyper_multicore.scheduler.config import TaskType
 from hyper_multicore.tasks import _cann_typed_tiling
+from hyper_multicore.tasks._cann_tiling import compile_platform as _compile_platform
 from hyper_multicore.tasks._cann_tiling import quant_batch_matmul_tiling, tiling_cache_context
 from hyper_multicore.tasks.utils import fill_expert_compute_tasks
 
@@ -38,7 +38,6 @@ _STREAMK_MATMUL_OFFSET = 88
 _STREAMK_SPLIT_OFFSET = 128
 _STREAMK_TILE_EDGE = 256
 _STREAMK_KEY = 11 << 8
-_PLATFORM_LOCK = RLock()
 _TILING_SCOPE = ContextVar("_TILING_SCOPE", default=None)
 
 
@@ -52,27 +51,6 @@ class MxBmmTiling:
     def scratch_bytes(self) -> int:
         # The CANN Stream-K ABI allocates a full 256x256 FP32 slot per native Cube.
         return self.native_cubes * _STREAMK_TILE_EDGE ** 2 * 4
-
-
-@contextmanager
-def _compile_platform(device, cubes):
-    """Read platform attributes lazily from the active NPU."""
-    # Keep CANN and Torch imports lazy for CPU-only planning.
-    import torch  # pylint: disable=import-outside-toplevel
-    from tbe.common import platform  # pylint: disable=import-outside-toplevel
-
-    with _PLATFORM_LOCK, torch.npu.device(device):
-        # The TBE compile platform is process-wide, separate from the runtime device.
-        current = tuple(platform.get_soc_spec(name) for name in ("SOC_VERSION", "AICORE_TYPE", "CORE_NUM"))
-        target = (torch.npu.get_device_name(device), "AiCore", cubes)
-        if target == current:
-            yield
-            return
-        try:
-            platform.set_current_compile_soc_info(*target)
-            yield
-        finally:
-            platform.set_current_compile_soc_info(*current)
 
 
 @contextmanager

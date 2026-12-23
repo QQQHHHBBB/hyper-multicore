@@ -26,6 +26,7 @@
 #ifdef __DAV_CUBE__
 #include "common/mega_moe/adapters/arch35/gmm/bf16_worker.h"
 #endif
+#include "common/mega_kda/kda950_streamk.h"
 #include "common/mega_kda/kda950_cp_shmem.h"
 #include "common/mega_kda/kda950_cp_merge.h"
 
@@ -109,18 +110,29 @@ static_assert(sizeof(Kda950CpPreProcessBwdTiling) <= sizeof(Kda950SubtaskRecord:
 static_assert(sizeof(Kda950CpShmemTiling) <= sizeof(Kda950SubtaskRecord::tiling_bytes),
               "CpShmem tiling exceeds Kda950SubtaskRecord::tiling_bytes");
 
+template <bool IsGemm>
 __aicore__ inline void LoadSubtaskRecord(GM_ADDR table, uint32_t byteOffset, Kda950SubtaskRecord &rec) {
   auto *base = reinterpret_cast<__gm__ uint32_t *>(table + byteOffset);
   AscendC::GlobalTensor<uint32_t> gt;
   gt.SetGlobalBuffer(base, KDA950_SUBTASK_SLOT_BYTES / sizeof(uint32_t));
-  // Invalidate all 8 x 64B cache lines (512 bytes) before scalar reads.
-  for (uint32_t cl = 0; cl < KDA950_SUBTASK_SLOT_BYTES / 64U; ++cl) {
+  // GEMM reads three operands, optional workspace and one compact tiling.
+  // Keep the shared slot ABI, and invalidate every cache line covering those fields.
+  constexpr uint32_t tileOffset = offsetof(Kda950SubtaskRecord, tiling_bytes);
+  constexpr uint32_t bytes = IsGemm ? tileOffset + sizeof(Kda950Bf16GemmTiling) : KDA950_SUBTASK_SLOT_BYTES;
+  for (uint32_t cl = 0; cl < (bytes + 63U) / 64U; ++cl) {
     AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
                                       AscendC::DcciDst::CACHELINE_OUT>(gt[cl * 16U]);
   }
   auto *dst = reinterpret_cast<uint32_t *>(&rec);
-  for (uint32_t i = 0; i < KDA950_SUBTASK_SLOT_BYTES / sizeof(uint32_t); ++i) {
-    dst[i] = gt.GetValue(i);
+  if constexpr (IsGemm) {
+    constexpr uint32_t operands = 3;
+    constexpr uint32_t header = offsetof(Kda950SubtaskRecord, buf_idx) / sizeof(uint32_t);
+    constexpr uint32_t offsets = offsetof(Kda950SubtaskRecord, extra_u64) / sizeof(uint32_t);
+    for (uint32_t i = 0; i < header + operands + 1; ++i) dst[i] = gt.GetValue(i);
+    for (uint32_t i = offsets; i < offsets + 2 * operands; ++i) dst[i] = gt.GetValue(i);
+    for (uint32_t i = tileOffset / sizeof(uint32_t); i < bytes / sizeof(uint32_t); ++i) dst[i] = gt.GetValue(i);
+  } else {
+    for (uint32_t i = 0; i < bytes / sizeof(uint32_t); ++i) dst[i] = gt.GetValue(i);
   }
 }
 
@@ -151,7 +163,7 @@ struct Kda950InvocationProtocol {
 
 class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::ALL,
                                              RuntimeStorageBoundsPolicy::GRAPH_OWNED,
-                                             Kda950InvocationProtocol, false, TaskDescriptorPolicy::FULL> {
+                                             Kda950InvocationProtocol, false, TaskDescriptorPolicy::NO_TENSOR_DESCS> {
  public:
   static constexpr uint32_t RUNTIME_IDX = KDA950_BUFFER_LIMIT;
   static constexpr uint32_t EVENT_IDX = RUNTIME_IDX + 1U;
@@ -163,11 +175,23 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
 
   __aicore__ inline void ExecuteComputeKernel(const TaskDesc &task) {
     Kda950SubtaskRecord rec{};
-    LoadSubtaskRecord(this->input_list[0], task.tiling_data_offset, rec);
     const uint32_t logicalCore = task.extra_value_0;
     const uint32_t logicalCount = task.extra_value_1;
 
+    if (task.task_type == TaskType::TASK_MATMUL) {
+      LoadSubtaskRecord<true>(this->input_list[0], task.tiling_data_offset, rec);
+      if (rec.flags == KDA950_BF16_STREAMK_NT || rec.flags == KDA950_BF16_STREAMK_TN) {
+        RunProjectionStreamK(rec, logicalCore, logicalCount);
+      } else {
+        RunBf16GemmCube(rec, logicalCore, logicalCount);
+      }
+      return;
+    }
+    LoadSubtaskRecord<false>(this->input_list[0], task.tiling_data_offset, rec);
     switch (task.task_type) {
+      case TaskType::TASK_ADD_CUSTOM:
+        AddProjectionGrad(rec, logicalCore, logicalCount);
+        break;
       case TaskType::TASK_KDA_FS_BETA_FOLD:
         RunFold<false>(rec, logicalCore, logicalCount);
         break;
@@ -209,9 +233,6 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
         break;
       case TaskType::TASK_KDA_FS_PARAM_REDUCE:
         RunA6Stage12ReduceAiv(rec, logicalCore, logicalCount);
-        break;
-      case TaskType::TASK_MATMUL:
-        RunBf16GemmCube(rec, logicalCore, logicalCount);
         break;
       case TaskType::TASK_KDA_FS_CP_CONV_HALO:
         RunCpConvHaloFwd(rec, logicalCore, logicalCount);
@@ -284,7 +305,9 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
         BufPtr(rec.buf_idx[6]), BufPtr(rec.buf_idx[7]), BufPtr(rec.buf_idx[8]),
         BufPtr(rec.buf_idx[9]), BufPtr(rec.buf_idx[10]), BufPtr(rec.buf_idx[11]),
         t.headOffset, t.headCount, t.totalHeads, t.seqLen, t.seqNum,
-        isVarLen, hasConvState, storeFinalConv, logicalWorker, logicalWorkers);
+        isVarLen, hasConvState, storeFinalConv, logicalWorker, logicalWorkers,
+        static_cast<uint32_t>(rec.extra_u64[0]), static_cast<uint32_t>(rec.extra_u64[1]),
+        static_cast<uint32_t>(rec.extra_u64[2]));
 #else
     (void)rec;
     (void)logicalWorker;
@@ -557,6 +580,21 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     args.attnOut = args.tiling.outputSequenceMajor
                        ? attnOutBase
                        : OffsetHeadMajorPtr(attnOutBase, headOffset, seqLen, 128ULL, sizeof(bfloat16_t));
+
+    const uint64_t firstChunk = rec.extra_u64[2];
+    if (firstChunk != 0ULL) {
+      args.h += firstChunk * headStride * 128ULL * 128ULL * sizeof(bfloat16_t);
+      if (args.tiling.isVarLen) {
+        // The original document indices resolve absolute token offsets.
+        args.chunkIndices += firstChunk * 2ULL * sizeof(int64_t);
+      } else {
+        const uint64_t rows = firstChunk * 64ULL;
+        args.qgScaled += rows * 128ULL * sizeof(bfloat16_t);
+        args.aqk += rows * 64ULL * sizeof(bfloat16_t);
+        args.vNew += rows * 128ULL * sizeof(bfloat16_t);
+        args.attnOut += rows * headStride * 128ULL * sizeof(bfloat16_t);
+      }
+    }
 
     if ((rec.flags & KDA950_A3_FLAG_USE_AIV_MOVER) != 0U) {
       KdaFinalize::DispatchFinalize<true>(args);
@@ -859,6 +897,60 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
 #endif
   }
 
+  // Each worker owns disjoint contiguous tiles. Round once per branch, as in eager BF16 add.
+  __aicore__ __attribute__((noinline)) void AddProjectionGrad(const Kda950SubtaskRecord &rec,
+                                                              uint32_t worker, uint32_t workers) {
+#ifndef __DAV_CUBE__
+    using namespace AscendC;
+    constexpr uint32_t tile = 8192;
+    const uint64_t elements = rec.extra_u64[0];
+    GlobalTensor<bfloat16_t> acc, part;
+    acc.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(BufPtr(rec.buf_idx[0])), elements);
+    part.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(BufPtr(rec.buf_idx[1])) + rec.extra_u64[1], elements);
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf;
+    pipe.InitBuffer(buf, tile * (2 * sizeof(float) + 2 * sizeof(bfloat16_t)));
+    auto lhs = buf.Get<bfloat16_t>();
+    auto rhs = lhs[tile];
+    auto a = buf.Get<float>()[tile];
+    auto b = a[tile];
+    for (uint64_t start = worker * tile; start < elements; start += workers * tile) {
+      uint32_t count = elements - start < tile ? static_cast<uint32_t>(elements - start) : tile;
+      DataCopyExtParams copy{1, count * 2U, 0, 0, 0};
+      DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
+      DataCopyPad(lhs, acc[start], copy, pad);
+      DataCopyPad(rhs, part[start], copy, pad);
+      PipeBarrier<PIPE_ALL>();
+      Cast(a, lhs, RoundMode::CAST_NONE, count);
+      Cast(b, rhs, RoundMode::CAST_NONE, count);
+      PipeBarrier<PIPE_V>();
+      Add(a, a, b, count);
+      PipeBarrier<PIPE_V>();
+      Cast(lhs, a, RoundMode::CAST_RINT, count);
+      PipeBarrier<PIPE_ALL>();
+      DataCopyPad(acc[start], lhs, copy);
+      PipeBarrier<PIPE_ALL>();
+    }
+#endif
+  }
+
+  __aicore__ inline void RunProjectionStreamK(const Kda950SubtaskRecord &rec, uint32_t lane, uint32_t workers) {
+    using ND = asc::te::nd_ext_layout_ptn;
+    using DN = asc::te::dn_ext_layout_ptn;
+    StreamKTile t{};
+    UnpackTiling(rec.tiling_bytes, t);
+    GM_ADDR a = BufPtr(rec.buf_idx[0]);
+    GM_ADDR b = BufPtr(rec.buf_idx[1]);
+    GM_ADDR out = BufPtr(rec.buf_idx[2]) + rec.extra_u64[2];
+    GM_ADDR workspace = BufPtr(rec.buf_idx[3]) + rec.extra_u64[0];
+    const uint32_t cacheMode = static_cast<uint32_t>(rec.extra_u64[1]);
+    if (rec.flags == KDA950_BF16_STREAMK_NT) {
+      RunStreamK<ND, DN>(t, lane, workers, a, b, out, workspace, cacheMode);
+    } else {
+      RunStreamK<DN, ND>(t, lane, workers, a, b, out, workspace, cacheMode);
+    }
+  }
+
   __aicore__ __attribute__((noinline)) void RunBf16GemmCube(const Kda950SubtaskRecord &rec,
                                                             uint32_t logicalCore, uint32_t logicalCount) {
 #ifdef __DAV_CUBE__
@@ -872,22 +964,27 @@ class Kda950Worker : public KernelWorkerBase<Kda950Worker, VectorWorkerPolicy::A
     AscendC::AscendCUtils::SetOverflow(1);
     using ND = asc::te::nd_ext_layout_ptn;
     using DN = asc::te::dn_ext_layout_ptn;
+    MulticoreBf16::GmmTile tile{};
+    if (rec.flags == KDA950_BF16_GEMM_TILE_M256_N128_K64) {
+      tile = MulticoreBf16::GmmTile{256, 128, 64, 1};
+    } else if (rec.flags == KDA950_BF16_GEMM_TILE_M128_N256_K64) {
+      tile = MulticoreBf16::GmmTile{128, 256, 64, 1};
+    } else if (rec.flags == KDA950_BF16_GEMM_TILE_DW128) {
+      tile = MulticoreBf16::GmmTile{128, 128, 64, 1};
+    } else if (rec.flags == KDA950_BF16_GEMM_TILE_M64_N128) {
+      tile = MulticoreBf16::GmmTile{64, 128, 128, 2};
+    } else if (rec.flags == KDA950_BF16_GEMM_TILE_M128_N128) {
+      tile = MulticoreBf16::GmmTile{128, 128, 128, 2};
+    }
     if (t.layout == KDA950_BF16_GEMM_NT) {
-      MulticoreBf16::RunStandardGmm<ND, DN, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U);
+      MulticoreBf16::RunStandardGmm<ND, DN, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U, tile);
     } else if (t.layout == KDA950_BF16_GEMM_NN) {
-      // The B projection input gradient spans all 128 columns. Each Cube owns complete rows.
-      MulticoreBf16::GmmTile tile{};
-      if (rec.flags == KDA950_BF16_GEMM_TILE_M64_N128) {
-        tile = MulticoreBf16::GmmTile{64, 128, 128, 2};
-      } else if (rec.flags == KDA950_BF16_GEMM_TILE_M128_N128) {
-        tile = MulticoreBf16::GmmTile{128, 128, 128, 2};
-      }
       MulticoreBf16::RunStandardGmm<ND, ND, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U, tile);
     } else if (t.layout == KDA950_BF16_GEMM_TN) {
       if (t.outputBytes == 4U) {
-        MulticoreBf16::RunStandardGmm<DN, ND, float>(p, a, b, c, logicalCore, logicalCount, 0U);
+        MulticoreBf16::RunStandardGmm<DN, ND, float>(p, a, b, c, logicalCore, logicalCount, 0U, tile);
       } else {
-        MulticoreBf16::RunStandardGmm<DN, ND, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U);
+        MulticoreBf16::RunStandardGmm<DN, ND, bfloat16_t>(p, a, b, c, logicalCore, logicalCount, 0U, tile);
       }
     } else {
       AscendC::Trap();

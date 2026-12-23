@@ -321,16 +321,7 @@ __aicore__ inline uint32_t getAllEventsOffset(__gm__ uint8_t *tiling) {
   return getAllTasksOffset(tiling) + sizeof(TaskDesc) * getRuntimeTaskCapacity(tiling);
 }
 
-__aicore__ inline void getTaskDesc(__gm__ uint8_t *tiling, TaskDesc *tilingData, uint32_t index_size) {
-  uint32_t size = getAllTasksOffset(tiling) + index_size * sizeof(TaskDesc);
-
-  tilingData->task_type = (*(__gm__ TaskType *)(tiling + size));
-  tilingData->task_aicore_type = (*(__gm__ TaskAiCoreType *)(tiling + size + UINT32_T_SIZE));
-  tilingData->num_inputs = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 2));
-  tilingData->num_outputs = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 3));
-  tilingData->trigger_event = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 4));
-  tilingData->dependent_event = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 5));
-  uint32_t start_size = size + UINT32_T_SIZE * 6;
+__aicore__ inline void getTaskTensorDescs(__gm__ uint8_t *tiling, TaskDesc *tilingData, uint32_t start_size) {
   for (uint32_t i = 0; i < MAX_INPUTS_PER_TASK; i++) {
     (tilingData->inputs)[i].tensor_type = (*(__gm__ uint32_t *)(tiling + start_size));
     start_size = start_size + UINT32_T_SIZE;
@@ -383,6 +374,22 @@ __aicore__ inline void getTaskDesc(__gm__ uint8_t *tiling, TaskDesc *tilingData,
     (tilingData->outputs)[i].dynamic_dim = (*(__gm__ uint32_t *)(tiling + start_size));
     start_size = start_size + UINT32_T_SIZE;
   }
+}
+
+template <bool SkipTensors = false>
+__aicore__ inline void getTaskDesc(__gm__ uint8_t *tiling, TaskDesc *tilingData, uint32_t index_size) {
+  uint32_t size = getAllTasksOffset(tiling) + index_size * sizeof(TaskDesc);
+
+  tilingData->task_type = (*(__gm__ TaskType *)(tiling + size));
+  tilingData->task_aicore_type = (*(__gm__ TaskAiCoreType *)(tiling + size + UINT32_T_SIZE));
+  tilingData->num_inputs = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 2));
+  tilingData->num_outputs = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 3));
+  tilingData->trigger_event = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 4));
+  tilingData->dependent_event = (*(__gm__ uint32_t *)(tiling + size + UINT32_T_SIZE * 5));
+  if constexpr (!SkipTensors) {
+    getTaskTensorDescs(tiling, tilingData, size + offsetof(TaskDesc, inputs));
+  }
+  uint32_t start_size = size + offsetof(TaskDesc, tiling_data_position);
   tilingData->tiling_data_position = (*(__gm__ uint32_t *)(tiling + start_size));
   start_size = start_size + UINT32_T_SIZE;
   tilingData->tiling_data_offset = (*(__gm__ uint32_t *)(tiling + start_size));

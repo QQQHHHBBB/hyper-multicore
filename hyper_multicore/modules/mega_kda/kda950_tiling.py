@@ -3,15 +3,18 @@
 """ABI-locked host tiling & descriptor packers for HyperMegaKda950 (Ascend 950DT / arch35)."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Sequence
+from functools import lru_cache
+from itertools import accumulate
 import ctypes
 import struct
 
 from .workspace import align_up
 
 KDA950_LAUNCH_MAGIC = 0x4B443935  # "KD95"
-KDA950_LAUNCH_VERSION = 3
-KDA950_BUFFER_LIMIT = 80
+KDA950_LAUNCH_VERSION = 4
+KDA950_BUFFER_LIMIT = 88
 KDA950_INVALID_BUF = 0xFFFFFFFF
 KDA950_SUBTASK_SLOT_BYTES = 512
 KDA950_SUBTASK_MAX_BUFS = 28
@@ -65,6 +68,11 @@ KDA950_CP_FLAG_STATE_READY = 1 << 23
 KDA950_CP_FLAG_B_ONLY = 1 << 24
 KDA950_BF16_GEMM_TILE_M64_N128 = 1
 KDA950_BF16_GEMM_TILE_M128_N128 = 2
+KDA950_BF16_GEMM_TILE_DW128 = 3
+KDA950_BF16_GEMM_TILE_M256_N128_K64 = 4
+KDA950_BF16_GEMM_TILE_M128_N256_K64 = 5
+KDA950_BF16_STREAMK_NT = 6
+KDA950_BF16_STREAMK_TN = 7
 KDA950_BF16_GEMM_NN = 0
 KDA950_BF16_GEMM_NT = 1
 KDA950_BF16_GEMM_TN = 2
@@ -79,7 +87,7 @@ ARCH35_UB_GUARD_BYTES = 16 * 1024
 
 
 class Kda950LaunchDescriptorC(ctypes.Structure):
-    """Exact mirror of MulticoreKda950::Kda950LaunchDescriptor (680 bytes)."""
+    """Exact mirror of MulticoreKda950::Kda950LaunchDescriptor (744 bytes)."""
 
     _fields_ = [
         ("runtime_bytes", ctypes.c_uint64),
@@ -379,7 +387,7 @@ class CpShmemTilingC(ctypes.Structure):
 CP_SHMEM_GEN_RECORD_OFFSET = Kda950SubtaskRecordC.tiling_bytes.offset + CpShmemTilingC.gen.offset
 
 
-assert ctypes.sizeof(Kda950LaunchDescriptorC) == 680
+assert ctypes.sizeof(Kda950LaunchDescriptorC) == 744
 assert ctypes.sizeof(Kda950SubtaskRecordC) == KDA950_SUBTASK_SLOT_BYTES
 assert ctypes.sizeof(A1PrepareRuntimeTilingC) == 72
 assert ctypes.sizeof(A2FwdHTilingC) == KDA950_SUBTASK_TILING_BYTES
@@ -441,6 +449,14 @@ def pack_launch_descriptor(
     return bytes(desc)
 
 
+_SUBTASK = struct.Struct(
+    f"=II{KDA950_SUBTASK_MAX_BUFS}I{KDA950_SUBTASK_MAX_EXTRA}Q{KDA950_SUBTASK_TILING_BYTES}s"
+)
+_UNUSED_BUFS = (KDA950_INVALID_BUF,) * KDA950_SUBTASK_MAX_BUFS
+_UNUSED_EXTRA = (0,) * KDA950_SUBTASK_MAX_EXTRA
+assert _SUBTASK.size == ctypes.sizeof(Kda950SubtaskRecordC) == KDA950_SUBTASK_SLOT_BYTES
+
+
 def pack_subtask_record(
     *,
     kind: int,
@@ -456,18 +472,11 @@ def pack_subtask_record(
         raise ValueError(f"Too many extra_u64 entries: {len(extra_u64)} > {KDA950_SUBTASK_MAX_EXTRA}")
     if len(tiling_bytes) > KDA950_SUBTASK_TILING_BYTES:
         raise ValueError(f"tiling_bytes too large: {len(tiling_bytes)} > {KDA950_SUBTASK_TILING_BYTES}")
-    rec = Kda950SubtaskRecordC()
-    rec.kind = int(kind)
-    rec.flags = int(flags)
-    for i in range(KDA950_SUBTASK_MAX_BUFS):
-        rec.buf_idx[i] = KDA950_INVALID_BUF
-    for i, bidx in enumerate(buf_indices):
-        rec.buf_idx[i] = int(bidx)
-    for i, val in enumerate(extra_u64):
-        rec.extra_u64[i] = int(val)
-    if tiling_bytes:
-        ctypes.memmove(ctypes.addressof(rec.tiling_bytes), tiling_bytes, len(tiling_bytes))
-    return bytes(rec)
+    # The fixed-width string field zero-pads the unused tail of the native slot.
+    return _SUBTASK.pack(
+        kind, flags, *buf_indices, *_UNUSED_BUFS[len(buf_indices):],
+        *extra_u64, *_UNUSED_EXTRA[len(extra_u64):], tiling_bytes,
+    )
 
 
 def pack_a1_tiling(
@@ -527,61 +536,55 @@ def _compute_a2_balanced_core_bounds(
     num_cores: int,
 ) -> list[int]:
     """Mirror FLA ChunkFwdHTilingProcessor::FillBalancedCoreBounds for varlen load balancing."""
+    return list(_a2_bounds(tuple(seq_chunk_counts or ()), num_heads, num_cores))
+
+
+@lru_cache(maxsize=8)
+def _a2_bounds(seq_chunk_counts: tuple[int, ...], num_heads: int, num_cores: int) -> tuple[int, ...]:
+    """Share only immutable partitions between forward and recompute."""
     if not seq_chunk_counts or num_cores <= 0 or num_cores > KDA950_A2_MAX_CORE_BOUNDS:
-        return []
-    total_tasks = len(seq_chunk_counts) * num_heads
-    if total_tasks < num_cores:
-        return []
-    units: list[tuple[int, int]] = []  # (weight, task_begin)
-    cursor = 0
-    for chunks in seq_chunk_counts:
-        if chunks <= 0:
-            return []
-        for h in range(0, num_heads, 2):
-            pair_h = 2 if (h + 1 < num_heads) else 1
-            units.append((pair_h * chunks, cursor))
-            cursor += pair_h
-    if cursor != total_tasks or not units or num_cores > len(units):
-        return []
+        return ()
+    pairs = (num_heads + 1) // 2
+    units = len(seq_chunk_counts) * pairs
+    if units < num_cores or min(seq_chunk_counts) <= 0:
+        return ()
 
-    weights = [w for w, _ in units]
-    lo, hi = max(weights), sum(weights)
+    def task_end(unit: int) -> int:
+        # A document with an odd head count ends in a single-head unit.
+        docs, tail = divmod(unit, pairs)
+        return docs * num_heads + 2 * tail
 
-    def _greedy_spans(cap: int) -> int:
-        spans, acc = 1, 0
-        for w in weights:
-            if acc + w > cap and acc > 0:
-                spans += 1
-                acc = w
-            else:
-                acc += w
-        return spans
+    if units == num_cores:
+        if num_heads % 2 == 0:
+            return tuple(range(2, 2 * units + 1, 2))
+        return tuple(task_end(i) for i in range(1, units + 1))
 
+    # Jump to each greedy split instead of rescanning every head at each cap.
+    widths = (2,) * (num_heads // 2) + (1,) * (num_heads % 2)
+    weights = [width * count for count in seq_chunk_counts for width in widths]
+    prefix = list(accumulate(weights, initial=0))
+    average = (prefix[-1] + num_cores - 1) // num_cores
+    largest = max(weights)
+    # At this upper bound, each nonfinal greedy group consumes at least the average.
+    lo, hi = max(largest, average), average + largest - 1
     while lo < hi:
-        mid = (lo + hi) // 2
-        if _greedy_spans(mid) <= num_cores:
-            hi = mid
+        cap = (lo + hi) // 2
+        end = 0
+        for _ in range(num_cores):
+            end = bisect_right(prefix, prefix[end] + cap, end + 1) - 1
+            if end == units:
+                hi = cap
+                break
         else:
-            lo = mid + 1
-    cap = lo
+            lo = cap + 1
 
-    bounds: list[int] = []
-    span_count = 1
-    acc = 0
-    for idx, (w, task_begin) in enumerate(units):
-        remaining_units = len(units) - idx
-        remaining_spans = num_cores - span_count
-        must_split = (acc > 0 and (acc + w > cap or remaining_units <= remaining_spans))
-        if must_split and span_count < num_cores:
-            bounds.append(task_begin)
-            span_count += 1
-            acc = w
-        else:
-            acc += w
-    bounds.append(total_tasks)
-    if len(bounds) != num_cores:
-        return []
-    return bounds
+    bounds = []
+    end = 0
+    for remaining in reversed(range(num_cores)):
+        # Reserve at least one complete unit per remaining core, as FLA does.
+        end = bisect_right(prefix, prefix[end] + lo, end + 1, units - remaining + 1) - 1
+        bounds.append(task_end(end))
+    return tuple(bounds)
 
 
 def pack_a2_tiling(
@@ -789,6 +792,21 @@ def a6_stage12_offsets(num_cores: int, total_chunks: int, num_heads: int) -> tup
     return slot_bytes, slot_bytes + gate_bytes
 
 
+def _set_dhu_partition(t: A5BwdDhuTilingC, num_heads: int, seq_num: int, num_cores: int) -> None:
+    max_heads = min(4, num_heads)
+    best_heads, best_cost = max_heads, 1 << 60
+    for heads in range(1, max_heads + 1):
+        tn = seq_num * ((num_heads + heads - 1) // heads)
+        rounds = (tn + min(num_cores, tn) - 1) // min(num_cores, tn)
+        aiv_chains = (heads + 1) // 2
+        cost = rounds * (max(20 * heads, 32 * aiv_chains) + 5)
+        if cost <= best_cost:
+            best_cost, best_heads = cost, heads
+    t.headsPerTask = best_heads
+    t.headWindowNum = (num_heads + best_heads - 1) // best_heads
+    t.taskNum = seq_num * t.headWindowNum
+
+
 def pack_a5_tiling(
     *,
     batch: int,
@@ -824,18 +842,7 @@ def pack_a5_tiling(
     t.chunkTaskNum = total_chunks if is_varlen else batch * t.chunkNumForT
     t.seqNum = seq_num
 
-    max_heads = min(4, num_heads)
-    best_heads, best_cost = max_heads, 1 << 60
-    for heads in range(1, max_heads + 1):
-        tn = seq_num * ((num_heads + heads - 1) // heads)
-        rounds = (tn + min(num_cores, tn) - 1) // min(num_cores, tn)
-        aiv_chains = (heads + 1) // 2
-        cost = rounds * (max(20 * heads, 32 * aiv_chains) + 5)
-        if cost <= best_cost:
-            best_cost, best_heads = cost, heads
-    t.headsPerTask = best_heads
-    t.headWindowNum = (num_heads + best_heads - 1) // best_heads
-    t.taskNum = seq_num * t.headWindowNum
+    _set_dhu_partition(t, num_heads, seq_num, num_cores)
     t.isVariable = 1 if is_varlen else 0
     t.hasDh0 = 1 if has_dh0 else 0
     t.hasGk = 1
@@ -951,15 +958,13 @@ def pack_a6_tiling(
     t.scale = scale
     t.lowerBound = lower_bound
 
-    slot_bytes = num_cores * A6_SLOT_BYTES_PER_CORE
-    task_heads = t.totalChunkNum * num_heads
-    gate_bytes = align_up(task_heads * 32, 512)
-    dt_bytes = align_up(task_heads * 128 * 4, 512)
-    t.slotWorkspaceOffset = 0
-    t.gatePartialOffset = slot_bytes
-    t.dtBiasPartialOffset = slot_bytes + gate_bytes
-    ws_bytes = align_up(slot_bytes + gate_bytes + dt_bytes, 512)
+    t.gatePartialOffset, t.dtBiasPartialOffset, ws_bytes = _a6_workspace(num_cores, t.totalChunkNum, t.NV)
     return bytes(t), ws_bytes
+
+
+def _a6_workspace(cores: int, chunks: int, heads: int) -> tuple[int, int, int]:
+    gate, bias = a6_stage12_offsets(cores, chunks, heads)
+    return gate, bias, bias + align_up(chunks * heads * 128 * 4, 512)
 
 
 def pack_mx_bmm_descriptor(
@@ -1104,3 +1109,161 @@ def pack_cp_shmem_tiling(
             lastSegStart=last_seg_start,
         )
     )
+
+
+def bind_sequence_tilings(plan, stages, previous, layout, workspace, offsets) -> tuple[bytes, int]:
+    """Bind the current batch without changing an existing queue or saved forward."""
+    from hyper_multicore.scheduler.config import TaskType
+
+    result = bytearray(plan.subtask_bytes)
+    resize = (layout.sequences != previous.sequences or layout.chunks != previous.chunks
+              or layout.rows != previous.rows or layout.beta_stream != previous.beta_stream)
+    ws_bytes = plan.workspace_bytes
+    if resize:
+        ws_bytes = _resize_records(plan, result, layout, workspace, offsets)
+    windows = ()
+    window = 0
+    if layout.windows and (resize or previous.windows != layout.windows):
+        windows = tuple((a, b - a) for a, b in zip((0, *layout.windows), layout.windows) if b > a)
+    for stage in stages:
+        kind = stage.task
+        pos = stage.offset + Kda950SubtaskRecordC.tiling_bytes.offset
+        if kind == TaskType.TASK_KDA_FS_CP_CONV_HALO:
+            CpShmemTilingC.from_buffer(result, pos).boundaryEnd = layout.last_start
+        elif kind == TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD:
+            halo = CpShmemTilingC.from_buffer(result, pos)
+            halo.boundaryEnd, halo.lastSegStart = layout.first_end, layout.last_start
+        elif kind == TaskType.TASK_KDA_FS_CP_TRANSITION:
+            CpPreProcessFwdTilingC.from_buffer(result, pos).bos = layout.last_start
+        elif kind == TaskType.TASK_KDA_FS_CP_BWD_INIT:
+            CpPreProcessBwdTilingC.from_buffer(result, pos).eos = layout.first_end
+        elif kind == TaskType.TASK_KDA_FS_FWD_FINALIZE and windows:
+            # Every head group visits the same nonempty windows in row order.
+            first, count = windows[window]
+            window = (window + 1) % len(windows)
+            Kda950SubtaskRecordC.from_buffer(result, stage.offset).extra_u64[2] = first
+            a3 = A3FinalizeTilingC.from_buffer(result, pos)
+            a3.seqNum, a3.totalChunks = layout.sequences, count
+        elif kind == TaskType.TASK_KDA_FS_FWD_H:
+            a2 = A2FwdHTilingC.from_buffer(result, pos)
+            if resize:
+                a2.batch = a2.tokenBatch = layout.sequences
+                if workspace is not None:
+                    a2.seqlen = layout.rows
+            if previous.chunk_counts != layout.chunk_counts:
+                bounds = _compute_a2_balanced_core_bounds(layout.chunk_counts, a2.kNumHead, stage.count)
+                a2.coreBoundCount = len(bounds)
+                a2.coreTaskBounds = type(a2.coreTaskBounds)(*bounds)
+    return bytes(result), ws_bytes
+
+
+def _resize_records(plan, records, layout, workspace, offsets) -> int:
+    """Only varlen plans with the same stage topology can reach this path."""
+    from hyper_multicore.scheduler.config import TaskType
+
+    docs, chunks, rows = layout.sequences, layout.chunks, layout.rows
+    ws_bytes = plan.workspace_bytes
+    if workspace is not None:
+        gate, bias, a6_size = _a6_workspace(plan.num_cube_cores, chunks, workspace.heads)
+        stream_offset = align_up(max(workspace.before_a6, a6_size), 512)
+        ws_bytes = stream_offset + (layout.beta_stream[2] if layout.beta_stream else 0)
+    for slot in plan.cp_gen_record_indices:
+        pos = slot * KDA950_SUBTASK_SLOT_BYTES + Kda950SubtaskRecordC.tiling_bytes.offset
+        cp = CpShmemTilingC.from_buffer(records, pos)
+        cp.seqNum = docs
+        if workspace is not None:
+            cp.seqLen = rows
+    if offsets is None:
+        offsets = range(0, len(records), KDA950_SUBTASK_SLOT_BYTES)
+    for off in offsets:
+        rec = Kda950SubtaskRecordC.from_buffer(records, off)
+        pos = off + Kda950SubtaskRecordC.tiling_bytes.offset
+        kind = rec.kind
+        if kind == TaskType.TASK_KDA_CONV:
+            conv = ShortConvTilingC.from_buffer(records, pos)
+            conv.seqNum = docs
+            if workspace is not None:
+                conv.seqLen = rows
+        elif kind == TaskType.TASK_KDA_FS_FWD_PREPARE:
+            a1 = A1PrepareRuntimeTilingC.from_buffer(records, pos)
+            a1.seqNum, a1.totalChunks = docs, chunks
+            if workspace is not None:
+                a1.seqLen = rows
+        elif kind == TaskType.TASK_KDA_FS_BWD_PREPARE:
+            a4 = A4BwdPrepareTilingC.from_buffer(records, pos)
+            a4.seqNum, a4.T = docs, rows
+            a4.totalChunkNum = a4.chunkTaskNum = chunks
+            a4.workTaskNum = a4.headWindowNum * chunks
+        elif kind == TaskType.TASK_KDA_FS_BWD_DHU:
+            a5 = A5BwdDhuTilingC.from_buffer(records, pos)
+            a5.seqNum, a5.T = docs, rows
+            a5.chunkNumForT = (rows + 63) // 64
+            a5.totalChunkNum = a5.chunkTaskNum = chunks
+            _set_dhu_partition(a5, a5.HK, docs, plan.num_cube_cores)
+        elif kind == TaskType.TASK_KDA_FS_BWD_FINALIZE:
+            a6 = A6BwdFinalizeTilingC.from_buffer(records, pos)
+            a6.seqNum, a6.T = docs, rows
+            a6.totalChunkNum = a6.chunkTaskNum = chunks
+            a6.workTaskNum = a6.headWindowNum * chunks
+            a6.gatePartialOffset, a6.dtBiasPartialOffset = gate, bias
+        elif kind in (TaskType.TASK_KDA_CONV_GRAD, TaskType.TASK_KDA_FS_PARAM_REDUCE):
+            # Attention-only reduction records have a different ABI and keep their exact key.
+            conv = ShortConvTilingC.from_buffer(records, pos)
+            conv.seqNum, conv.seqLen = docs, rows
+            rec.extra_u64[1:4] = (chunks, gate, bias)
+        elif workspace is None:
+            continue
+        elif kind == TaskType.TASK_KDA_FS_CP_BWD_INIT:
+            CpPreProcessBwdTilingC.from_buffer(records, pos).seqLen = rows
+        elif kind == TaskType.TASK_KDA_NORM_GRAD:
+            norm = GatedRmsNormTilingC.from_buffer(records, pos)
+            norm.seqLen = norm.rowCount = rows
+        elif kind == TaskType.TASK_ADD_CUSTOM:
+            elements = rows * workspace.input_width
+            rec.extra_u64[0] = elements
+            if rec.extra_u64[1]:
+                rec.extra_u64[1] = elements
+        elif kind == TaskType.TASK_MATMUL and rec.flags == KDA950_BF16_STREAMK_TN:
+            data, policy, _ = layout.beta_stream
+            rec.extra_u64[:2] = (stream_offset, policy)
+            records[pos:pos + len(data)] = data
+        elif kind == TaskType.TASK_MATMUL:
+            tile = Bf16GemmTilingC.from_buffer(records, pos)
+            if tile.layout == KDA950_BF16_GEMM_TN:
+                tile.k = rows  # dW packed destination offsets do not depend on rows.
+            else:
+                tile.m = rows
+                if rec.extra_u64[2]:  # Second BF16 dX plane, byte offset.
+                    rec.extra_u64[2] = rows * tile.n * 2
+    return ws_bytes
+
+
+def projection_tiles(records: bytes) -> tuple:
+    """Identify full-K projections once, independent of document metadata."""
+    from hyper_multicore.scheduler.config import TaskType
+
+    requests = []
+    for offset in range(0, len(records), KDA950_SUBTASK_SLOT_BYTES):
+        kind, flags = struct.unpack_from("=II", records, offset)
+        if kind == TaskType.TASK_MATMUL and not flags:
+            tile = Bf16GemmTilingC.from_buffer_copy(records, offset + Kda950SubtaskRecordC.tiling_bytes.offset)
+            if tile.outputBytes == 2:
+                requests.append((offset, tile.m, tile.n, tile.k, ("NN", "NT", "TN")[tile.layout]))
+    return tuple(requests)
+
+
+def apply_cann_tiles(records: bytes, device, cubes: int, context: tuple, requests=None) -> bytes:
+    """Apply eager CANN choices to this binding only. Explicit and Stream-K flags stay intact."""
+    from hyper_multicore.tasks._cann_tiling import bf16_matmul_tile
+
+    flags = {(128, 128, 64): KDA950_BF16_GEMM_TILE_DW128,
+             (256, 128, 64): KDA950_BF16_GEMM_TILE_M256_N128_K64,
+             (128, 256, 64): KDA950_BF16_GEMM_TILE_M128_N256_K64}
+    result = None
+    for offset, m, n, k, layout in projection_tiles(records) if requests is None else requests:
+        native = bf16_matmul_tile(m, n, k, layout, device, cubes, context)
+        if native in flags:
+            if result is None:
+                result = bytearray(records)
+            struct.pack_into("=I", result, offset + Kda950SubtaskRecordC.flags.offset, flags[native])
+    return records if result is None else bytes(result)

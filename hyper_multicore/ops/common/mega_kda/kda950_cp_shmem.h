@@ -917,10 +917,8 @@ __aicore__ __attribute__((noinline)) void RunKda950CpShiftMaterializeAiv(
   pipe.Destroy();
 }
 
-// 4f. 1-Hop Parallel Multi-Peer Dual-QP UDMA Lower-Triangular Exchange (CP <= 8, vec_count == cpSize).
-// AIV p (0..cpSize-1) exclusively owns peer p's Dual-QP UDMA (QP0+QP1):
-//   - FWD: AIV p > cpRank sends hm to peer p (slot cpRank); AIV p < cpRank waits on peer p concurrently.
-//   - BWD: AIV p < cpRank sends dhm to peer p (slot cpRank); AIV p > cpRank waits on peer p concurrently.
+// Direct exchange uses disjoint send and receive lanes. roundIdx is the first
+// document-local peer in this contiguous range. Each peer retains exclusive dual-QP ownership.
 __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
     GM_ADDR commSend, GM_ADDR commRecv, const Kda950CpShmemTiling &t, uint32_t peerBase, bool isBwd,
     uint32_t logicalWorker, uint32_t logicalWorkers) {
@@ -930,8 +928,8 @@ __aicore__ __attribute__((noinline)) void RunKda950CpDirectAllGatherAiv(
       t.cpSize > KDA950_CP_MAX_SCAN_ROUNDS || t.totalHeads == 0U) {
     return;
   }
-  const uint32_t p = logicalWorker;
-  if (p == t.cpRank) {
+  const uint32_t p = t.roundIdx + logicalWorker;
+  if (logicalWorker >= logicalWorkers || p >= t.cpSize || p == t.cpRank) {
     return;
   }
   const Kda950CpCommLayout cl = ComputeKda950CpCommLayout(t.totalHeads);
