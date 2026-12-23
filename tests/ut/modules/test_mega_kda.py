@@ -941,3 +941,21 @@ def test_layout_rebinding_matches_cold_plan(backward, recompute):
                 assert initial.cache_token is not result.cache_token
                 assert initial.subtask_bytes != result.subtask_bytes
         assert len(cache) == (2 if backward else 1)
+
+
+@cpu_test
+def test_chunk_index_cache_uses_counts_not_document_offsets():
+    """Only the offset vector changes until the per-document chunk counts change."""
+    dev = torch.device("cpu")
+    arena = kda._ScratchArena(0)
+    with patch.object(kda, "_upload_metadata", wraps=kda._upload_metadata) as upload:
+        first = arena.get_cu_ci_tensors((0, 1, 128), 64, dev)
+        for cut in range(2, 64):
+            cu, ci, n, total, counts = arena.get_cu_ci_tensors((0, cut, 128), 64, dev)
+            assert cu.tolist() == [0, cut, 128] and ci is first[1]
+            assert (n, total, counts) == (2, 3, (1, 2))
+        assert upload.call_count == 64
+        changed = arena.get_cu_ci_tensors((0, 65, 128), 64, dev)
+        assert changed[1].tolist() == [0, 0, 0, 1, 1, 0]
+        assert changed[1] is not first[1]
+        assert first[0].tolist() == [0, 1, 128]

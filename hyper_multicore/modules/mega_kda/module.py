@@ -160,6 +160,7 @@ def _slice_bwd_scratch_specs(
 
 
 _QUEUE_LIMIT = 16
+_BATCH_LIMIT = 8
 _Resources = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]
 
 
@@ -204,6 +205,7 @@ class _ScratchArena:
         self._cu_ci_cache: OrderedDict[
             tuple[tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]
         ] = OrderedDict()
+        self._chunk_indices: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
         self.queues: OrderedDict[bytes, torch.Tensor] = OrderedDict()
         self.records: OrderedDict[bytes, tuple[tuple, torch.Tensor]] = OrderedDict()
         self.indices: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
@@ -231,19 +233,26 @@ class _ScratchArena:
             self._cu_ci_cache.move_to_end(key)
             return cached
         seq_num = len(local_cu) - 1
-        ci_list = build_chunk_indices(local_cu, chunk_size)
-        total_chunks = len(ci_list) // 2
         seq_chunk_counts = tuple(
             (local_cu[i + 1] - local_cu[i] + chunk_size - 1) // chunk_size
             for i in range(seq_num)
         )
         with torch.inference_mode(False):
             cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
-            ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
-        val = (cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts)
+            # Chunk indices contain (document, chunk-in-document), never token
+            # offsets. A shifted boundary can therefore reuse the entire table.
+            ci_t = self._chunk_indices.get(seq_chunk_counts)
+            if ci_t is None:
+                ci_list = build_chunk_indices(local_cu, chunk_size)
+                ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
+                self._chunk_indices[seq_chunk_counts] = ci_t
+                if len(self._chunk_indices) > _BATCH_LIMIT:
+                    self._chunk_indices.popitem(last=False)
+            self._chunk_indices.move_to_end(seq_chunk_counts)
+        val = (cu_t, ci_t, seq_num, ci_t.numel() // 2, seq_chunk_counts)
         self._cu_ci_cache[key] = val
         # Carry the current batch across layers and a few outstanding microbatches.
-        while len(self._cu_ci_cache) > 8:
+        while len(self._cu_ci_cache) > _BATCH_LIMIT:
             self._cu_ci_cache.popitem(last=False)
         return val
 
