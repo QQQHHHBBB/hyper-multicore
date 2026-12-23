@@ -840,7 +840,7 @@ def test_automatic_projection_tiling(mode):
         for layer in layers:
             layer(*args, cu_seqlens=meta, o_proj_weight=wo).sum().backward()
         assert tile.call_count == 2
-        a, b = [list(layer._plan_device_cache.values())[-1] for layer in layers]
+        a, b = [next(reversed(layer._plan_device_cache.values())).resources for layer in layers]
         assert all(a[i].data_ptr() != b[i].data_ptr() for i in range(4))
         lookup.reset_mock()
         layer(*args, cu_seqlens=meta, o_proj_weight=wo).sum().backward()
@@ -885,3 +885,30 @@ def test_inference_warmup_then_training(mode):
         arena = layer._arenas[x.device]
         assert not arena.buffer.is_inference()
         assert not next(iter(arena._cu_ci_cache.values()))[0].is_inference()
+
+
+@cpu_test
+@pytest.mark.parametrize("share", [True, False])
+def test_queue_reuse_with_changing_cp_boundaries(share):
+    """A new document cut updates records but does not duplicate a worker queue."""
+    device = torch.device("cpu")
+    layer = kda.MegaKda(num_heads=32, device=device, share_pool=share)
+    arena = layer._arenas[device] = kda._ScratchArena(0)
+    args = dict(_shape(), cp_size=8, cp_rank=2, has_in_prefix=True, has_out_suffix=True,
+                is_varlen=True, seq_num=2, total_chunks=129, seq_chunk_counts=(31, 98))
+    buffers = [torch.empty(64)]
+    for cut in range(1930, 1960):
+        fwd = plan.build_kda950_fwd_plan(**args, output_save=True, last_seg_start=cut)
+        res = layer._get_plan_device_resources(fwd, device)
+        desc = layer._get_launch_meta(fwd, buffers, device)
+        assert res[1].numpy().tobytes() == fwd.subtask_bytes
+        if cut == 1930:
+            initial, meta = res, desc
+        else:
+            assert all(res[i] is initial[i] for i in (0, 2, 3))
+            assert res[1] is not initial[1] and desc is meta
+        if res[4] is not None:
+            res[1].index_fill_(0, res[4], cut)
+    assert len(layer._plan_device_cache) == 1
+    assert len(arena.queues) == len(arena.records) == int(share)
+    assert layer._get_launch_meta(fwd, [torch.empty(65)], device) is not meta

@@ -159,24 +159,36 @@ def _slice_bwd_scratch_specs(
     return tuple(slices), off
 
 
-def _upload_plan(
+_QUEUE_LIMIT = 16
+_Resources = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]
+
+
+@dataclass
+class _QueueSlot:
+    binding: tuple[object, tuple | None]
+    resources: _Resources
+
+
+def _upload_queue(plan, device):
+    return _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
+
+
+def _upload_records(
     plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> torch.Tensor:
     records = plan.subtask_bytes
     if context is not None:
         if context != _projection_context(device):
             raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
         records = apply_cann_tiles(records, device, plan.num_cube_cores, context)
-    runtime_u8 = _upload_metadata(torch.frombuffer(bytearray(plan.runtime_bytes), dtype=torch.uint8), device)
-    # CP generations are patched in-place on NPU with index_fill_.
-    subtasks_i32 = _upload_metadata(torch.frombuffer(bytearray(records), dtype=torch.int32), device)
-    gen_idx_t: torch.Tensor | None = None
-    if plan.cp_gen_record_indices:
-        stride_i32 = KDA950_SUBTASK_SLOT_BYTES // 4
-        off_i32 = CP_SHMEM_GEN_RECORD_OFFSET // 4
-        indices = [idx * stride_i32 + off_i32 for idx in plan.cp_gen_record_indices]
-        gen_idx_t = _upload_metadata(torch.tensor(indices, dtype=torch.int64, device="cpu"), device)
-    return runtime_u8, subtasks_i32, gen_idx_t
+    return _upload_metadata(torch.frombuffer(bytearray(records), dtype=torch.int32), device)
+
+
+def _generation_indices(slots, device):
+    if not slots:
+        return None
+    indices = [(idx * KDA950_SUBTASK_SLOT_BYTES + CP_SHMEM_GEN_RECORD_OFFSET) // 4 for idx in slots]
+    return _upload_metadata(torch.tensor(indices, dtype=torch.int64, device="cpu"), device)
 
 
 # Persistent storage must remain writable when inference warmup is followed by training.
@@ -192,7 +204,9 @@ class _ScratchArena:
         self._cu_ci_cache: OrderedDict[
             tuple[tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor, int, int, tuple[int, ...]]
         ] = OrderedDict()
-        self.templates: OrderedDict[object, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self.queues: OrderedDict[bytes, torch.Tensor] = OrderedDict()
+        self.records: OrderedDict[bytes, tuple[tuple, torch.Tensor]] = OrderedDict()
+        self.indices: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
         self.launch_meta: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
 
     def reserve(self, size: int, device: torch.device) -> torch.Tensor:
@@ -228,23 +242,39 @@ class _ScratchArena:
             ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
         val = (cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts)
         self._cu_ci_cache[key] = val
-        while len(self._cu_ci_cache) > 64:
+        # Carry the current batch across layers and a few outstanding microbatches.
+        while len(self._cu_ci_cache) > 8:
             self._cu_ci_cache.popitem(last=False)
         return val
 
-    def get_template(
-        self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = (plan.cache_token, context)
-        cached = self.templates.get(key)
-        if cached is not None:
-            self.templates.move_to_end(key)
-            return cached
-        template = _upload_plan(plan, device, context)
-        self.templates[key] = template
-        if len(self.templates) > 128:
-            self.templates.popitem(last=False)
-        return template
+    def get_queue(self, plan, device):
+        key = plan.runtime_bytes
+        if key not in self.queues:
+            self.queues[key] = _upload_queue(plan, device)
+            if len(self.queues) > _QUEUE_LIMIT:
+                self.queues.popitem(last=False)
+        self.queues.move_to_end(key)
+        return self.queues[key]
+
+    def get_records(self, plan, device, context, binding):
+        # Only the latest immutable records per queue are useful across layers.
+        key = plan.runtime_bytes
+        entry = self.records.get(key)
+        if entry is None or entry[0] != binding:
+            entry = (binding, _upload_records(plan, device, context))
+            self.records[key] = entry
+            if len(self.records) > _QUEUE_LIMIT:
+                self.records.popitem(last=False)
+        self.records.move_to_end(key)
+        slots = plan.cp_gen_record_indices
+        if not slots:
+            return entry[1], None
+        if slots not in self.indices:
+            self.indices[slots] = _generation_indices(slots, device)
+            if len(self.indices) > _QUEUE_LIMIT:
+                self.indices.popitem(last=False)
+        self.indices.move_to_end(slots)
+        return entry[1], self.indices[slots]
 
 
 _SHARED_ARENAS: WeakValueDictionary[tuple[torch.device, int], _ScratchArena] = WeakValueDictionary()
@@ -406,7 +436,7 @@ class _KdaRuntime(nn.Module):
         self.share_pool = True
         self._num_cube_cores_override = None
         self._dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
-        self._plan_device_cache: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self._plan_device_cache: OrderedDict[tuple[torch.device, bytes, int], _QueueSlot] = OrderedDict()
         self._launch_meta_cache: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._arenas: dict[torch.device, _ScratchArena] = {}
 
@@ -462,28 +492,37 @@ class _KdaRuntime(nn.Module):
 
     def _get_plan_device_resources(
         self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context=None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        key = (plan.cache_token, device, context)
-        cached = self._plan_device_cache.get(key)
-        if cached is not None:
+    ) -> _Resources:
+        # Serialized queues include all event dependencies and worker assignments.
+        # bytes equality also protects against collisions after CPU schedule eviction.
+        key = (device, plan.runtime_bytes, plan.event_capacity)
+        binding = (plan.cache_token, context)
+        slot = self._plan_device_cache.get(key)
+        if slot is not None:
             self._plan_device_cache.move_to_end(key)
-            return cached
+            if slot.binding == binding:
+                return slot.resources
+        arena = self._arenas.get(device) if self.share_pool else None
         with torch.inference_mode(False):
-            arena = self._arenas.get(device) if self.share_pool else None
             if arena is None:
-                runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device, context)
+                tasks = _upload_records(plan, device, context)
+                indices = _generation_indices(plan.cp_gen_record_indices, device)
             else:
-                runtime, subtasks, gen_idx_t = arena.get_template(plan, device, context)
-                # The native ABI marks runtime and task buffers writable. Never submit the
-                # shared originals, even when a plan has no CP generation fields.
-                runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
-            events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
-            diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
-        val = (runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t)
-        self._plan_device_cache[key] = val
-        while len(self._plan_device_cache) > 128:
+                records, indices = arena.get_records(plan, device, context, binding)
+                # CP generation updates and the writable ABI require layer-private copies.
+                tasks = records.clone()
+            if slot is None:
+                runtime = arena.get_queue(plan, device).clone() if arena else _upload_queue(plan, device)
+                # All launch paths reset the counters on the bound stream before submission.
+                events = torch.empty(plan.event_capacity * 4, dtype=torch.uint8, device=device)
+                diag = torch.zeros(256, dtype=torch.uint8, device=device)
+            else:
+                runtime, _, events, diag, _ = slot.resources
+        resources = (runtime, tasks, events, diag, indices)
+        self._plan_device_cache[key] = _QueueSlot(binding, resources)
+        if len(self._plan_device_cache) > _QUEUE_LIMIT:
             self._plan_device_cache.popitem(last=False)
-        return val
+        return resources
 
     def _get_launch_meta(
         self,
@@ -494,7 +533,7 @@ class _KdaRuntime(nn.Module):
         arena = self._arenas.get(device) if self.share_pool else None
         cache = arena.launch_meta if arena is not None else self._launch_meta_cache
         buf_bytes = tuple(t.nbytes for t in buffers)
-        key = (plan.cache_token, device, buf_bytes)
+        key = (device, len(plan.runtime_bytes), plan.event_capacity, plan.num_cube_cores, buf_bytes)
         cached = cache.get(key)
         if cached is not None:
             cache.move_to_end(key)
