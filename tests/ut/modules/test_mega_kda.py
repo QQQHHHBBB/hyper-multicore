@@ -864,3 +864,24 @@ def test_live_tiling_context_on_npu_only():
         assert kda._projection_context(torch.device("cpu")) is None
         assert kda._projection_context(SimpleNamespace(type="npu")) is None
         assert kda._projection_context(SimpleNamespace(type="npu")) == ("live",)
+
+
+@cpu_test
+@pytest.mark.parametrize("mode", ["save", "recompute"])
+def test_inference_warmup_then_training(mode):
+    """Persistent events, scratch and CP metadata outlive their allocation mode."""
+    x = torch.ones(64, 256, dtype=torch.bfloat16, requires_grad=True)
+    args = (x, x, x, x, x[:, :2].contiguous(), x)
+    layer = kda.MegaKda(num_heads=2, device="cpu", share_pool=False, save_mode=mode)
+    with patch.object(kda, "_detect_num_cube_cores", return_value=32), \
+         patch.object(torch.accelerator, "current_stream", return_value=SimpleNamespace(stream_id=0)), \
+         patch.object(kda, "mega_kda_950_op"):
+        with torch.inference_mode():
+            assert layer(*args, cu_seqlens=(0, 31, 64)).is_inference()
+        with torch.no_grad():
+            layer(*args, cu_seqlens=(0, 31, 64))
+        layer(*args, cu_seqlens=(0, 31, 64)).sum().backward()
+        assert x.grad is not None
+        arena = layer._arenas[x.device]
+        assert not arena.buffer.is_inference()
+        assert not next(iter(arena._cu_ci_cache.values()))[0].is_inference()

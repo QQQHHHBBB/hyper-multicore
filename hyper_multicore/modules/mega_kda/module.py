@@ -179,6 +179,7 @@ def _upload_plan(
     return runtime_u8, subtasks_i32, gen_idx_t
 
 
+# Persistent storage must remain writable when inference warmup is followed by training.
 class _ScratchArena:
     """Stream-local scratch and read-only metadata, independent of saved tensors and outputs."""
 
@@ -198,7 +199,8 @@ class _ScratchArena:
         if self.buffer is None or self.buffer.numel() < size:
             self.views.clear()
             self.buffer = None
-            self.buffer = torch.empty(size, device=device, dtype=torch.uint8)
+            with torch.inference_mode(False):
+                self.buffer = torch.empty(size, device=device, dtype=torch.uint8)
         return self.buffer
 
     def remember(self, key: tuple[Any, ...], views: Any) -> None:
@@ -221,8 +223,9 @@ class _ScratchArena:
             (local_cu[i + 1] - local_cu[i] + chunk_size - 1) // chunk_size
             for i in range(seq_num)
         )
-        cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
-        ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
+        with torch.inference_mode(False):
+            cu_t = _upload_metadata(torch.tensor(local_cu, dtype=torch.int64, device="cpu"), device)
+            ci_t = _upload_metadata(torch.tensor(ci_list, dtype=torch.int64, device="cpu"), device)
         val = (cu_t, ci_t, seq_num, total_chunks, seq_chunk_counts)
         self._cu_ci_cache[key] = val
         while len(self._cu_ci_cache) > 64:
@@ -429,11 +432,12 @@ class _KdaRuntime(nn.Module):
     def _get_dummies(self, device: torch.device) -> dict[str, torch.Tensor]:
         d = self._dummy_cache.get(device)
         if d is None:
-            d = {
-                "cu": torch.zeros((2,), dtype=torch.int64, device=device),
-                "ci": torch.zeros((2,), dtype=torch.int64, device=device),
-                "pad512": torch.zeros((512,), dtype=torch.uint8, device=device),
-            }
+            with torch.inference_mode(False):
+                d = {
+                    "cu": torch.zeros((2,), dtype=torch.int64, device=device),
+                    "ci": torch.zeros((2,), dtype=torch.int64, device=device),
+                    "pad512": torch.zeros((512,), dtype=torch.uint8, device=device),
+                }
             self._dummy_cache[device] = d
         return d
 
@@ -443,7 +447,8 @@ class _KdaRuntime(nn.Module):
         length = tokens * heads
         ones = cache.get("unit_beta")
         if ones is None or ones.numel() < length:
-            ones = torch.ones(length, dtype=torch.bfloat16, device=device)
+            with torch.inference_mode(False):
+                ones = torch.ones(length, dtype=torch.bfloat16, device=device)
             cache["unit_beta"] = ones
         return ones[:length].view(tokens, heads)
 
@@ -463,16 +468,17 @@ class _KdaRuntime(nn.Module):
         if cached is not None:
             self._plan_device_cache.move_to_end(key)
             return cached
-        arena = self._arenas.get(device) if self.share_pool else None
-        if arena is None:
-            runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device, context)
-        else:
-            runtime, subtasks, gen_idx_t = arena.get_template(plan, device, context)
-            # The native ABI marks runtime and task buffers writable. Never submit the
-            # shared originals, even when a plan has no CP generation fields.
-            runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
-        events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
-        diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
+        with torch.inference_mode(False):
+            arena = self._arenas.get(device) if self.share_pool else None
+            if arena is None:
+                runtime_u8, subtasks_i32, gen_idx_t = _upload_plan(plan, device, context)
+            else:
+                runtime, subtasks, gen_idx_t = arena.get_template(plan, device, context)
+                # The native ABI marks runtime and task buffers writable. Never submit the
+                # shared originals, even when a plan has no CP generation fields.
+                runtime_u8, subtasks_i32 = runtime.clone(), subtasks.clone()
+            events_u8 = torch.zeros((plan.event_capacity * 4,), dtype=torch.uint8, device=device)
+            diag_u8 = torch.zeros((256,), dtype=torch.uint8, device=device)
         val = (runtime_u8, subtasks_i32, events_u8, diag_u8, gen_idx_t)
         self._plan_device_cache[key] = val
         while len(self._plan_device_cache) > 128:
@@ -500,7 +506,8 @@ class _KdaRuntime(nn.Module):
             cube_count=plan.num_cube_cores,
             workspace_bytes=0,
         )
-        t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
+        with torch.inference_mode(False):
+            t = _upload_metadata(torch.frombuffer(bytearray(meta_bytes), dtype=torch.uint8), device)
         cache[key] = t
         while len(cache) > 128:
             cache.popitem(last=False)

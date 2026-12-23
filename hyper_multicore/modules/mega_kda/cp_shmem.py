@@ -141,8 +141,9 @@ class FsCpShmemPool:
             allocated = []
             try:
                 _collective.collective_call(validate_layout, group=group, stage="MegaKda CP layout validation")
-                for size in (send_bytes, recv_bytes):
-                    allocated.append(shmem.empty((size,), dtype=torch.uint8))
+                with torch.inference_mode(False):
+                    for size in (send_bytes, recv_bytes):
+                        allocated.append(shmem.empty((size,), dtype=torch.uint8))
                 send, recv = allocated
                 send.zero_()
                 recv.zero_()
