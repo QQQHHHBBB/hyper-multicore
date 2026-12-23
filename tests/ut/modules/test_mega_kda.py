@@ -1001,3 +1001,26 @@ def test_backward_after_batch_metadata_eviction(mode):
         for y in reversed(outputs):
             y.sum().backward()
     assert seen == cuts + cuts[::-1]
+
+
+@cpu_test
+def test_a2_partition_preserves_head_pairs_and_greedy_ties():
+    bounds = tiling._compute_a2_balanced_core_bounds
+    assert bounds((1, 9), 4, 4) == [2, 4, 6, 8]
+    assert bounds((1, 9), 3, 4) == [2, 3, 5, 6]
+    assert bounds((3, 1, 5), 3, 3) == [5, 8, 9]
+    assert bounds((2, 2), 6, 4) == [4, 8, 10, 12]
+    assert bounds((1, 0), 6, 2) == []
+    assert bounds((1,), 3, 3) == []
+
+
+@cpu_test
+def test_subtask_padding_matches_native_slot():
+    rec = tiling.Kda950SubtaskRecordC()
+    rec.kind, rec.flags = 3, 7
+    rec.buf_idx[:] = [1, 12] + [tiling.KDA950_INVALID_BUF] * (len(rec.buf_idx) - 2)
+    rec.extra_u64[0] = 1 << 45
+    rec.tiling_bytes[:3] = [11, 0, 99]
+    assert tiling.pack_subtask_record(
+        kind=3, flags=7, buf_indices=(1, 12), extra_u64=(1 << 45,), tiling_bytes=bytes([11, 0, 99]),
+    ) == bytes(rec)

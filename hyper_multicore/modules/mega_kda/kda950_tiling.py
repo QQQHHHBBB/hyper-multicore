@@ -3,7 +3,9 @@
 """ABI-locked host tiling & descriptor packers for HyperMegaKda950 (Ascend 950DT / arch35)."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Sequence
+from itertools import accumulate
 import ctypes
 import struct
 
@@ -446,6 +448,14 @@ def pack_launch_descriptor(
     return bytes(desc)
 
 
+_SUBTASK = struct.Struct(
+    f"=II{KDA950_SUBTASK_MAX_BUFS}I{KDA950_SUBTASK_MAX_EXTRA}Q{KDA950_SUBTASK_TILING_BYTES}s"
+)
+_UNUSED_BUFS = (KDA950_INVALID_BUF,) * KDA950_SUBTASK_MAX_BUFS
+_UNUSED_EXTRA = (0,) * KDA950_SUBTASK_MAX_EXTRA
+assert _SUBTASK.size == ctypes.sizeof(Kda950SubtaskRecordC) == KDA950_SUBTASK_SLOT_BYTES
+
+
 def pack_subtask_record(
     *,
     kind: int,
@@ -461,18 +471,11 @@ def pack_subtask_record(
         raise ValueError(f"Too many extra_u64 entries: {len(extra_u64)} > {KDA950_SUBTASK_MAX_EXTRA}")
     if len(tiling_bytes) > KDA950_SUBTASK_TILING_BYTES:
         raise ValueError(f"tiling_bytes too large: {len(tiling_bytes)} > {KDA950_SUBTASK_TILING_BYTES}")
-    rec = Kda950SubtaskRecordC()
-    rec.kind = int(kind)
-    rec.flags = int(flags)
-    for i in range(KDA950_SUBTASK_MAX_BUFS):
-        rec.buf_idx[i] = KDA950_INVALID_BUF
-    for i, bidx in enumerate(buf_indices):
-        rec.buf_idx[i] = int(bidx)
-    for i, val in enumerate(extra_u64):
-        rec.extra_u64[i] = int(val)
-    if tiling_bytes:
-        ctypes.memmove(ctypes.addressof(rec.tiling_bytes), tiling_bytes, len(tiling_bytes))
-    return bytes(rec)
+    # The fixed-width string field zero-pads the unused tail of the native slot.
+    return _SUBTASK.pack(
+        kind, flags, *buf_indices, *_UNUSED_BUFS[len(buf_indices):],
+        *extra_u64, *_UNUSED_EXTRA[len(extra_u64):], tiling_bytes,
+    )
 
 
 def pack_a1_tiling(
@@ -534,58 +537,43 @@ def _compute_a2_balanced_core_bounds(
     """Mirror FLA ChunkFwdHTilingProcessor::FillBalancedCoreBounds for varlen load balancing."""
     if not seq_chunk_counts or num_cores <= 0 or num_cores > KDA950_A2_MAX_CORE_BOUNDS:
         return []
-    total_tasks = len(seq_chunk_counts) * num_heads
-    if total_tasks < num_cores:
-        return []
-    units: list[tuple[int, int]] = []  # (weight, task_begin)
-    cursor = 0
-    for chunks in seq_chunk_counts:
-        if chunks <= 0:
-            return []
-        for h in range(0, num_heads, 2):
-            pair_h = 2 if (h + 1 < num_heads) else 1
-            units.append((pair_h * chunks, cursor))
-            cursor += pair_h
-    if cursor != total_tasks or not units or num_cores > len(units):
+    pairs = (num_heads + 1) // 2
+    units = len(seq_chunk_counts) * pairs
+    if units < num_cores or min(seq_chunk_counts) <= 0:
         return []
 
-    weights = [w for w, _ in units]
-    lo, hi = max(weights), sum(weights)
+    def task_end(unit: int) -> int:
+        # A document with an odd head count ends in a single-head unit.
+        docs, tail = divmod(unit, pairs)
+        return docs * num_heads + 2 * tail
 
-    def _greedy_spans(cap: int) -> int:
-        spans, acc = 1, 0
-        for w in weights:
-            if acc + w > cap and acc > 0:
-                spans += 1
-                acc = w
-            else:
-                acc += w
-        return spans
+    if units == num_cores:
+        if num_heads % 2 == 0:
+            return list(range(2, 2 * units + 1, 2))
+        return [task_end(i) for i in range(1, units + 1)]
 
+    # Jump to each greedy split instead of rescanning every head at each cap.
+    widths = (2,) * (num_heads // 2) + (1,) * (num_heads % 2)
+    weights = [width * count for count in seq_chunk_counts for width in widths]
+    prefix = list(accumulate(weights, initial=0))
+    lo, hi = max(max(weights), (prefix[-1] + num_cores - 1) // num_cores), prefix[-1]
     while lo < hi:
-        mid = (lo + hi) // 2
-        if _greedy_spans(mid) <= num_cores:
-            hi = mid
+        cap = (lo + hi) // 2
+        end = 0
+        for _ in range(num_cores):
+            end = bisect_right(prefix, prefix[end] + cap, end + 1) - 1
+            if end == units:
+                hi = cap
+                break
         else:
-            lo = mid + 1
-    cap = lo
+            lo = cap + 1
 
-    bounds: list[int] = []
-    span_count = 1
-    acc = 0
-    for idx, (w, task_begin) in enumerate(units):
-        remaining_units = len(units) - idx
-        remaining_spans = num_cores - span_count
-        must_split = (acc > 0 and (acc + w > cap or remaining_units <= remaining_spans))
-        if must_split and span_count < num_cores:
-            bounds.append(task_begin)
-            span_count += 1
-            acc = w
-        else:
-            acc += w
-    bounds.append(total_tasks)
-    if len(bounds) != num_cores:
-        return []
+    bounds = []
+    end = 0
+    for remaining in reversed(range(num_cores)):
+        # Reserve at least one complete unit per remaining core, as FLA does.
+        end = bisect_right(prefix, prefix[end] + lo, end + 1, units - remaining + 1) - 1
+        bounds.append(task_end(end))
     return bounds
 
 
