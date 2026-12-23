@@ -972,3 +972,32 @@ def test_grouped_a2_rebind_uses_each_groups_core_count():
             with patch.object(plan, "_FWD_PLAN_CACHE", OrderedDict()):
                 assert result == plan.build_kda950_fwd_plan(**dict(args, seq_chunk_counts=counts))
         assert len(cache) == 1
+
+
+@cpu_test
+@pytest.mark.parametrize("mode", ["save", "recompute"])
+def test_backward_after_batch_metadata_eviction(mode):
+    """Backward must recover its forward's snapshot even after the short batch cache rolls over."""
+    x = torch.ones(128, 256, dtype=torch.bfloat16, requires_grad=True)
+    args = (x, x, x, x, x[:, :2].contiguous(), x)
+    layer = kda.MegaKda(num_heads=2, device="cpu", save_mode=mode)
+    cu = torch.tensor([0, 1, 128])
+    seen = []
+
+    def submit(buffers, *_):
+        bounds = buffers[13].tolist()
+        assert buffers[14].tolist() == tiling.build_chunk_indices(bounds)
+        seen.append(bounds[1])
+
+    cuts = [1, 65, 5, 66, 8, 67, 15, 64, 127, 31, 92, 61]
+    with patch.object(kda, "_detect_num_cube_cores", return_value=32), \
+         patch.object(torch.accelerator, "current_stream", return_value=SimpleNamespace(stream_id=0)), \
+         patch.object(kda, "mega_kda_950_op", new=submit):
+        outputs = []
+        for cut in cuts:
+            cu[1] = cut
+            outputs.append(layer(*args, cu_seqlens=cu))
+        cu[1] = 33
+        for y in reversed(outputs):
+            y.sum().backward()
+    assert seen == cuts + cuts[::-1]
