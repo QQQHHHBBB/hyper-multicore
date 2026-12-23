@@ -23,6 +23,7 @@ from hyper_multicore.scheduler.worker_queues import install_worker_queues
 
 from .kda950_tiling import (
     bind_sequence_tilings,
+    projection_tiles,
     KDA950_A1_FLAG_BETA_SIGMOID,
     KDA950_A1_FLAG_EXTERNAL_STEP,
     KDA950_A1_FLAG_NORM_L2,
@@ -189,6 +190,7 @@ class Kda950FwdPlan:
     cp_policy: CpPolicy = CpPolicy("local", "local")
     # Position in cp_gen_record_indices, absent for attention-only plans.
     cp_halo_gen_index: int | None = None
+    tile_requests: tuple = field(default=(), repr=False)
     # Device cache entries can outlive this plan and its Python address.
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
@@ -1329,6 +1331,7 @@ def build_kda950_fwd_plan(
         cp_slots=cp_slots,
         cp_gen_record_indices=tuple(cp_gen_records),
         cp_halo_gen_index=cp_halo_gen_index,
+        tile_requests=projection_tiles(subtask_bytes),
     )
     _FWD_PLAN_CACHE[cache_key] = (layout, plan, pb.layout_stages(), None)
     while len(_FWD_PLAN_CACHE) > _FWD_PLAN_CACHE_LIMIT:
@@ -1417,6 +1420,7 @@ class Kda950BwdPlan:
     cp_policy: CpPolicy = CpPolicy("local", "local")
     # Position in cp_gen_record_indices, absent for attention-only plans.
     cp_halo_gen_index: int | None = None
+    tile_requests: tuple = field(default=(), repr=False)
     # Device cache entries can outlive this plan and its Python address.
     cache_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
@@ -2115,6 +2119,7 @@ def build_kda950_bwd_plan(
             cp_slots=cp_slots,
             cp_gen_record_indices=tuple(cp_gen_records),
             cp_halo_gen_index=cp_halo_gen_index,
+            tile_requests=projection_tiles(subtask_bytes),
         )
         _BWD_PLAN_CACHE[cache_key] = (
             layout, plan, pb.layout_stages(), _BackwardWorkspace(num_heads, pre_a6_bytes, beta_stream[2] if beta_stream else 0),

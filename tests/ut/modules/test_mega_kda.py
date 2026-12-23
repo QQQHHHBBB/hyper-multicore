@@ -456,7 +456,8 @@ def test_native_tile_copy():
              patch.object(_cann_tiling, "_bf16_tiling", return_value={}) as query, \
              patch.object(_cann_tiling, "_full_k_tile", return_value=(256, 128, 64)):
             data = tiling.apply_cann_tiles(result.subtask_bytes, "cpu", 32, context)
-            assert tiling.apply_cann_tiles(result.subtask_bytes, "cpu", 32, context) == data
+            with patch.object(tiling, "projection_tiles", side_effect=AssertionError("rescanned records")):
+                assert tiling.apply_cann_tiles(result.subtask_bytes, "cpu", 32, context, result.tile_requests) == data
             assert query.call_count == 2
             for device, cubes in (("npu:1", 32), ("cpu", 16)):
                 tiling.apply_cann_tiles(result.subtask_bytes, device, cubes, context)
@@ -844,8 +845,10 @@ def test_automatic_projection_tiling(mode):
         assert all(a[i].data_ptr() != b[i].data_ptr() for i in range(4))
         lookup.reset_mock()
         layer(*args, cu_seqlens=meta, o_proj_weight=wo).sum().backward()
-        lookup.assert_not_called()
+        assert lookup.call_count == 2
         lookup.return_value = ("b",)
+        with pytest.raises(RuntimeError, match="tiling context changed"):
+            layer(*args, cu_seqlens=meta, o_proj_weight=wo)
         with pytest.raises(RuntimeError, match="tiling context changed"):
             layer(*args, cu_seqlens=meta, o_proj_weight=wo[:128])
         meta = layer.prepare_sequence_metadata((0, 31, 64), 64)

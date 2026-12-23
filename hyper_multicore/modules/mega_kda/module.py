@@ -179,9 +179,7 @@ def _upload_records(
 ) -> torch.Tensor:
     records = plan.subtask_bytes
     if context is not None:
-        if context != _projection_context(device):
-            raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
-        records = apply_cann_tiles(records, device, plan.num_cube_cores, context)
+        records = apply_cann_tiles(records, device, plan.num_cube_cores, context, plan.tile_requests)
     return _upload_metadata(torch.frombuffer(bytearray(records), dtype=torch.int32), device)
 
 
@@ -508,6 +506,10 @@ class _KdaRuntime(nn.Module):
     def _get_plan_device_resources(
         self, plan: Kda950FwdPlan | Kda950BwdPlan, device: torch.device, context=None,
     ) -> _Resources:
+        # A prepared snapshot can outlive a deterministic-mode change. Check
+        # before both cache hits and misses, including another layer's template.
+        if context is not None and context != _projection_context(device):
+            raise RuntimeError("CANN tiling context changed. Prepare sequence metadata again")
         # Serialized queues include all event dependencies and worker assignments.
         # bytes equality also protects against collisions after CPU schedule eviction.
         key = (device, plan.runtime_bytes, plan.event_capacity)
