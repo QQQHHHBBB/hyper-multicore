@@ -959,3 +959,16 @@ def test_chunk_index_cache_uses_counts_not_document_offsets():
         assert changed[1].tolist() == [0, 0, 0, 1, 1, 0]
         assert changed[1] is not first[1]
         assert first[0].tolist() == [0, 1, 128]
+
+
+@cpu_test
+def test_grouped_a2_rebind_uses_each_groups_core_count():
+    """Two head groups on an odd number of Cubes have distinct partition sizes."""
+    args = dict(_shape(), num_cubes=31, output_save=True, seq_num=3, total_chunks=130,
+                is_varlen=True, head_groups=2)
+    with patch.object(plan, "_FWD_PLAN_CACHE", OrderedDict()) as cache:
+        for counts in ((3, 6, 121), (42, 60, 28), (3, 6, 121)):
+            result = plan.build_kda950_fwd_plan(**dict(args, seq_chunk_counts=counts))
+            with patch.object(plan, "_FWD_PLAN_CACHE", OrderedDict()):
+                assert result == plan.build_kda950_fwd_plan(**dict(args, seq_chunk_counts=counts))
+        assert len(cache) == 1

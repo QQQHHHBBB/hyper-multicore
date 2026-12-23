@@ -1110,15 +1110,15 @@ def pack_cp_shmem_tiling(
         )
     )
 
-def bind_sequence_tilings(records: bytes, first_end: int, last_start: int, cubes: int,
+def bind_sequence_tilings(records: bytes, stages, first_end: int, last_start: int,
                           counts: tuple[int, ...] | None, rebalance: bool) -> bytes:
     """Rebind only layout fields that cannot change worker queues or workspace sizes."""
     from hyper_multicore.scheduler.config import TaskType
 
     result = bytearray(records)
-    for offset in range(0, len(result), KDA950_SUBTASK_SLOT_BYTES):
-        kind = Kda950SubtaskRecordC.from_buffer(result, offset).kind
-        pos = offset + Kda950SubtaskRecordC.tiling_bytes.offset
+    for stage in stages:
+        kind = stage.task
+        pos = stage.offset + Kda950SubtaskRecordC.tiling_bytes.offset
         if kind == TaskType.TASK_KDA_FS_CP_CONV_HALO:
             CpShmemTilingC.from_buffer(result, pos).boundaryEnd = last_start
         elif kind == TaskType.TASK_KDA_FS_CP_CONV_HALO_BWD:
@@ -1129,9 +1129,9 @@ def bind_sequence_tilings(records: bytes, first_end: int, last_start: int, cubes
         elif kind == TaskType.TASK_KDA_FS_CP_BWD_INIT:
             CpPreProcessBwdTilingC.from_buffer(result, pos).eos = first_end
         elif rebalance and kind == TaskType.TASK_KDA_FS_FWD_H:
-            # Only single-group A2 is rebound. Multi-group plans key on counts.
+            # Use each head group's actual Cube count, including uneven splits.
             a2 = A2FwdHTilingC.from_buffer(result, pos)
-            bounds = _compute_a2_balanced_core_bounds(counts, a2.kNumHead, cubes)
+            bounds = _compute_a2_balanced_core_bounds(counts, a2.kNumHead, stage.count)
             a2.coreBoundCount = len(bounds)
             a2.coreTaskBounds = type(a2.coreTaskBounds)(*bounds)
     return bytes(result)
